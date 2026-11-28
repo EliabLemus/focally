@@ -93,9 +93,12 @@ final class ManagedFocusShortcutsService {
                 do {
                     let result = try Self.runShortcutsCommand(arguments: ["list", "--show-identifiers"])
                     let haystack = result.combinedOutput.lowercased()
+                    // t_e70d79c8: also track the generic by-name shortcut so
+                    // `focusByNameCommand` can prefer it when present.
+                    let candidates = ShortcutKind.allCases.map(\.installedShortcutName)
+                        + [Self.focusByNameShortcutName]
                     return Set(
-                        ShortcutKind.allCases
-                            .map(\.installedShortcutName)
+                        candidates
                             .filter { haystack.contains($0.lowercased()) }
                     )
                 } catch {
@@ -132,22 +135,84 @@ final class ManagedFocusShortcutsService {
 
     /// Bundled resource name of the single pre-signed generic shortcut that
     /// receives a Focus mode name as input and enables/disables it.
-    static let focusByNameShortcutName = "focally-focus-by-name-signed"
+    ///
+    /// t_e70d79c8: this shortcut is NOT bundled with the app — machines that
+    /// only installed the on/off pair (e.g. the owner's Mac) make
+    /// `shortcuts run … --input` exit with status 64. `runFocusByName` now
+    /// falls back to the on/off pair in that case; see `focusByNameCommand`.
+    nonisolated static let focusByNameShortcutName = "focally-focus-by-name-signed"
     static let focusByNameRunTimeout: TimeInterval = 5
 
-    /// Programmatic `shortcuts run` of the signed generic Focus shortcut.
-    /// Bounded at 5 s; throws on timeout or non-zero exit — the caller
-    /// (DNDReliabilityService) never retries.
+    /// The concrete `shortcuts run` invocation chosen for a focus-by-name
+    /// request. `byName` is a toggle on the named mode; the on/off pair
+    /// emulates that toggle when the generic shortcut is not installed.
+    enum FocusByNameCommand: Equatable, Sendable {
+        case byName(name: String, input: String)
+        case focusOn(name: String)
+        case focusOff(name: String)
+
+        /// Shortcut name to run (no `--input` for the on/off pair).
+        var shortcutName: String {
+            switch self {
+            case .byName(let name, _): return name
+            case .focusOn(let name), .focusOff(let name): return name
+            }
+        }
+
+        var arguments: [String] {
+            switch self {
+            case .byName(let name, let input): return ["run", name, "--input", input]
+            case .focusOn(let name): return ["run", name]
+            case .focusOff(let name): return ["run", name]
+            }
+        }
+    }
+
+    /// Pure t_e70d79c8 decision: which shortcut to run for a focus-by-name
+    /// request, given the shortcuts actually installed and the current focus
+    /// state (direction of the toggle).
+    ///
+    /// - by-name installed → run it with the mode name as input (unchanged).
+    /// - only on/off installed → emulate the toggle: focus-off when a Focus
+    ///   is currently active (deactivation), focus-on otherwise.
+    /// - unknown or partial installation state → keep the previous behavior
+    ///   and attempt the by-name shortcut, so a status-64 failure still
+    ///   surfaces as `escalationFailed` instead of a new failure path.
+    nonisolated static func focusByNameCommand(
+        installedShortcutNames: Set<String>,
+        modeName: String,
+        isAnyFocusActive: Bool
+    ) -> FocusByNameCommand {
+        if installedShortcutNames.contains(focusByNameShortcutName) {
+            return .byName(name: focusByNameShortcutName, input: modeName)
+        }
+        let focusOnName = ShortcutKind.focusOn.installedShortcutName
+        let focusOffName = ShortcutKind.focusOff.installedShortcutName
+        if installedShortcutNames.contains(focusOnName)
+            && installedShortcutNames.contains(focusOffName)
+        {
+            return isAnyFocusActive ? .focusOff(name: focusOffName) : .focusOn(name: focusOnName)
+        }
+        return .byName(name: focusByNameShortcutName, input: modeName)
+    }
+
+    /// Programmatic `shortcuts run` of the signed generic Focus shortcut,
+    /// falling back to the installed on/off pair when the generic shortcut
+    /// is absent (t_e70d79c8). Bounded at 5 s; throws on timeout or non-zero
+    /// exit — the caller (DNDReliabilityService) never retries.
     func runFocusByName(_ modeName: String) async throws {
-        let shortcutName = Self.focusByNameShortcutName
-        let input = modeName
+        let command = Self.focusByNameCommand(
+            installedShortcutNames: installedShortcutNames,
+            modeName: modeName,
+            isAnyFocusActive: ControlCenterFocusVerifier().isAnyFocusActive()
+        )
         let timeout = Self.focusByNameRunTimeout
         let result = try await Task.detached(priority: .userInitiated) {
-            try Self.runShortcutsCommand(arguments: ["run", shortcutName, "--input", input], timeout: timeout)
+            try Self.runShortcutsCommand(arguments: command.arguments, timeout: timeout)
         }.value
         guard result.terminationStatus == 0 else {
             throw FocusIntegrationError.processError(
-                "Focus-by-name shortcut exited with status \(result.terminationStatus)"
+                "Focus shortcut '\(command.shortcutName)' exited with status \(result.terminationStatus)"
             )
         }
     }

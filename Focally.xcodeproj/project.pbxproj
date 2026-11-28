@@ -119,6 +119,7 @@
 		A5C5DDFD64A5AA925679A34B /* AboutSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = FADCCBBE20EDDDB13F223879 /* AboutSettingsView.swift */; };
 		A9F5BE2EACA5842550643E95 /* CallClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6A5A10AF6D400717E42C7D19 /* CallClient.swift */; };
 		AAB08AFF8D55115118E12B39 /* SidebarView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 18DF9DEEC76304DC26DB445F /* SidebarView.swift */; };
+		AD0632A624E191CF839ECC61 /* ManagedFocusShortcutsServiceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 662BEAD237EB5921F4E1595B /* ManagedFocusShortcutsServiceTests.swift */; };
 		ADAA439E664426F93640E1CC /* GeneralSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 333B9C2677E37101A21C54C8 /* GeneralSettingsView.swift */; };
 		ADF6E6ACAE531242A66946CB /* AppIcon.icns in Resources */ = {isa = PBXBuildFile; fileRef = B7294FD9B10CC42662103B9B /* AppIcon.icns */; };
 		AF7E9E64A362E99F4A3E731A /* CalendarChangeDebounceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6537FE48383B60AE2C68DF98 /* CalendarChangeDebounceTests.swift */; };
@@ -255,6 +256,7 @@
 		63C42647B8773EC22F9893DA /* MediaDeviceCallDetector.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MediaDeviceCallDetector.swift; sourceTree = "<group>"; };
 		6537FE48383B60AE2C68DF98 /* CalendarChangeDebounceTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CalendarChangeDebounceTests.swift; sourceTree = "<group>"; };
 		65F3837E7FF3D0047E0011D3 /* FocusSessionDraft.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FocusSessionDraft.swift; sourceTree = "<group>"; };
+		662BEAD237EB5921F4E1595B /* ManagedFocusShortcutsServiceTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ManagedFocusShortcutsServiceTests.swift; sourceTree = "<group>"; };
 		67D595C270A8FFD564B6ADF4 /* Inter-Bold.ttf */ = {isa = PBXFileReference; lastKnownFileType = file; path = "Inter-Bold.ttf"; sourceTree = "<group>"; };
 		69BA6A62FBD191361AA67F13 /* Inter-Medium.ttf */ = {isa = PBXFileReference; lastKnownFileType = file; path = "Inter-Medium.ttf"; sourceTree = "<group>"; };
 		6A5A10AF6D400717E42C7D19 /* CallClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CallClient.swift; sourceTree = "<group>"; };
@@ -477,6 +479,7 @@
 				0267CB7D5ABFC1ED7C04FCAB /* Info.plist */,
 				3E768C8500E2AC29454C9BE2 /* KeychainSaveStrategyTests.swift */,
 				7E5DB55686DFAEB6AAB22D07 /* LayerTests.swift */,
+				662BEAD237EB5921F4E1595B /* ManagedFocusShortcutsServiceTests.swift */,
 				7D45A9AD04AA2DB82FAA8D10 /* MediaDeviceCallDetectorTests.swift */,
 				1F97C7FD0EFBC170712D1F75 /* NotificationCenterPresenterTests.swift */,
 				3FC0021CE8C96398C8B96A45 /* PomodoroStateTests.swift */,
@@ -959,6 +962,7 @@
 				2CED945CAF9A7201E1238792 /* FocusTimerServiceTests.swift in Sources */,
 				3E34543C9AF7B63E6CFDF047 /* KeychainSaveStrategyTests.swift in Sources */,
 				6F971A4BAF0AFD199B6948A1 /* LayerTests.swift in Sources */,
+				AD0632A624E191CF839ECC61 /* ManagedFocusShortcutsServiceTests.swift in Sources */,
 				80F5286EC2858D177EFA7DB2 /* MediaDeviceCallDetectorTests.swift in Sources */,
 				E027B93AC42F4CB17A141F4E /* NotificationCenterPresenterTests.swift in Sources */,
 				FDCE61CA17F494E3B712ACB5 /* PomodoroStateTests.swift in Sources */,
