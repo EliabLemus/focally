@@ -666,19 +666,26 @@ final class SystemCallProcessAttributor: CallProcessAttributing {
             mElement: kAudioObjectPropertyElementMain
         )
         var bundleIDs: [String] = []
+        var anyProcessInput = false
         for processID in processIDs {
             var isRunning: UInt32 = 0
             var runningSize = UInt32(MemoryLayout<UInt32>.size)
             guard AudioObjectGetPropertyData(processID, &inputAddress, 0, nil, &runningSize, &isRunning) == noErr, isRunning != 0 else {
                 continue
             }
+            // Process-level truth: SOME process reports input running even if
+            // bundle extraction fails. Never infer this from device state — on
+            // macOS 26 `DeviceIsRunningSomewhere` ignores its scope and reports
+            // true for output-only devices playing audio, which pinned ended
+            // calls active forever via the sentinel below.
+            anyProcessInput = true
             if let bundleID = Self.bundleIdentifier(for: processID) {
                 bundleIDs.append(bundleID)
             }
         }
-        if bundleIDs.isEmpty, Self.anyInputDeviceRunning() {
-            // Processes exist but attribution yielded nothing while a device is
-            // capturing (e.g. process bundle extraction blocked by TCC).
+        if bundleIDs.isEmpty, anyProcessInput {
+            // Processes run input but attribution yielded nothing (e.g. bundle
+            // extraction blocked by TCC).
             bundleIDs = [Self.unknownCaptureSentinel]
         }
         return bundleIDs
