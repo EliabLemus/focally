@@ -761,7 +761,10 @@ final class SystemCallProcessAttributor: CallProcessAttributing {
         )
         var runningAddress = AudioObjectPropertyAddress(
             mSelector: kAudioDevicePropertyDeviceIsRunningSomewhere,
-            mScope: kAudioObjectPropertyScopeGlobal,
+            // Input scope: a duplex device (headset) playing OUTPUT after a call
+            // must not count as input capture — global scope would keep the
+            // unknown-capture sentinel alive and pin the call active.
+            mScope: kAudioObjectPropertyScopeInput,
             mElement: kAudioObjectPropertyElementMain
         )
         return deviceIDs.contains { id in
