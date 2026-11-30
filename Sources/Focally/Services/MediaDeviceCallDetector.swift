@@ -736,7 +736,10 @@ final class SystemCallProcessAttributor: CallProcessAttributing {
         return anyInputDeviceRunning ? [unknownCaptureSentinel] : []
     }
 
-    /// True when at least one audio input device is currently running somewhere.
+    /// True when at least one audio INPUT device is currently running somewhere.
+    /// Output-only devices (speakers playing music) must not count — they would
+    /// keep the unknown-capture sentinel alive after a call ends and pin the
+    /// call active forever.
     nonisolated static func anyInputDeviceRunning() -> Bool {
         var address = AudioObjectPropertyAddress(
             mSelector: kAudioHardwarePropertyDevices,
@@ -751,12 +754,22 @@ final class SystemCallProcessAttributor: CallProcessAttributing {
         guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size, &deviceIDs) == noErr else {
             return false
         }
+        var inputAddress = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyStreams,
+            mScope: kAudioObjectPropertyScopeInput,
+            mElement: kAudioObjectPropertyElementMain
+        )
         var runningAddress = AudioObjectPropertyAddress(
             mSelector: kAudioDevicePropertyDeviceIsRunningSomewhere,
             mScope: kAudioObjectPropertyScopeGlobal,
             mElement: kAudioObjectPropertyElementMain
         )
         return deviceIDs.contains { id in
+            var streams: UInt32 = 0
+            var streamSize = UInt32(MemoryLayout<UInt32>.size)
+            guard AudioObjectGetPropertyDataSize(id, &inputAddress, 0, nil, &streamSize) == noErr, streamSize > 0 else {
+                return false
+            }
             var isRunning: UInt32 = 0
             var runningSize = UInt32(MemoryLayout<UInt32>.size)
             return AudioObjectGetPropertyData(id, &runningAddress, 0, nil, &runningSize, &isRunning) == noErr
