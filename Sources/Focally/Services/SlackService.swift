@@ -41,13 +41,13 @@ class SlackService {
     var workspaceEmojiCodes: [String] = []
     var workspaceEmojiImageURLs: [String: String] = [:]
     var lastActionMessage: String?
+    /// multi-workspace-slack: espejo observable de la lista de workspaces
+    /// (ids/nombres/primario; los tokens viven en el Keychain).
+    private(set) var workspaces: [SlackWorkspaceMetadata] = []
 
-    private let keychainKey = "slack-token"
     private let logger = Logger.slack
     private let dndSetSnoozeURL = URL(string: "https://slack.com/api/dnd.setSnooze")!
     private let requestPerformer: RequestPerformer?
-    private let apiClient: SlackAPIClient
-    private let statusService: SlackStatusService
     private let emojiUsageRecorder: EmojiUsageRecorder
     private let testTokenOverride: String??
     private let now: () -> Date
@@ -56,25 +56,156 @@ class SlackService {
     private var lastEmojiRefreshAt: Date?
     private var lastEmojiRefreshToken: String?
 
+    // MARK: multi-workspace-slack — motores por workspace
+
+    /// Motor por workspace: SU `SlackAPIClient` y SU `SlackStatusService`.
+    /// `SlackAPIClient` sigue siendo la ÚNICA gate 429/Retry-After; como su
+    /// estado por-método vive por instancia, una instancia por workspace lo
+    /// hace per-token sin tocar el cliente.
+    private struct WorkspaceEngine {
+        let metadata: SlackWorkspaceMetadata
+        let client: SlackAPIClient
+        let statusService: SlackStatusService
+        let token: String?
+    }
+
+    private let workspaceStore: SlackWorkspaceStore?
+    private let makeClient: () -> SlackAPIClient
+    private var engines: [WorkspaceEngine] = []
+
+    /// Test seam multi-workspace: mismo patrón que `callPresenceEventSink` —
+    /// fallo por workspace (ver `emitWorkspaceDiagnosticEvent`).
+    var workspaceDiagnosticEventSink: ((SlackWorkspaceDiagnosticEvent) -> Void)?
+
+    private var primaryEngine: WorkspaceEngine? {
+        engines.first(where: { $0.metadata.isPrimary }) ?? engines.first
+    }
+
     var token: String? {
         get {
             if let testTokenOverride {
                 return testTokenOverride
             }
-            return KeychainHelper.load(key: keychainKey)
+            return workspaceStore?.primaryToken
         }
         set {
             lastEmojiRefreshAt = nil
             lastEmojiRefreshToken = nil
-            apiClient.clearRateLimits()
             workspaceEmojiCodes = []
             workspaceEmojiImageURLs = [:]
-            if let value = newValue {
-                KeychainHelper.save(key: keychainKey, value: value)
-            } else {
-                KeychainHelper.delete(key: keychainKey)
+            if let workspaceStore {
+                // Alcance primario (compat con el flujo de token único):
+                // actualiza el token del workspace primario.
+                workspaceStore.setPrimaryToken(newValue)
+                rebuildEngines()
+                // Paridad con el comportamiento previo: al cambiar el token
+                // del primario se limpia SU gate — los demás workspaces
+                // conservan sus deadlines 429 (aislamiento per-token).
+                engines.first(where: { $0.metadata.isPrimary })?.client.clearRateLimits()
             }
         }
+    }
+
+    // MARK: - Gestión de workspaces (multi-workspace-slack)
+
+    @discardableResult
+    func addWorkspace(name: String, token: String) -> SlackWorkspaceMetadata? {
+        guard let workspaceStore else { return nil }
+        let metadata = workspaceStore.addWorkspace(name: name, token: token)
+        rebuildEngines()
+        return metadata
+    }
+
+    func removeWorkspace(id: String) {
+        guard let workspaceStore else { return }
+        workspaceStore.removeWorkspace(id: id)
+        rebuildEngines()
+    }
+
+    func setPrimaryWorkspace(id: String) {
+        guard let workspaceStore else { return }
+        workspaceStore.setPrimary(id: id)
+        rebuildEngines()
+    }
+
+    /// Reconstruye los motores desde el store. Los clientes de workspaces que
+    /// sobreviven se conservan (sus deadlines 429 son estado per-token); los
+    /// motores de workspaces removidos mueren con su gate.
+    private func rebuildEngines() {
+        guard let workspaceStore else { return }
+        let existing = Dictionary(uniqueKeysWithValues: engines.map { ($0.metadata.id, $0) })
+        engines = workspaceStore.workspaces.compactMap { metadata in
+            guard let token = workspaceStore.token(for: metadata), !token.isEmpty else { return nil }
+            if let kept = existing[metadata.id] {
+                return WorkspaceEngine(metadata: metadata, client: kept.client, statusService: kept.statusService, token: token)
+            }
+            let client = makeClient()
+            return WorkspaceEngine(metadata: metadata, client: client, statusService: SlackStatusService(client: client), token: token)
+        }
+        workspaces = workspaceStore.workspaces
+    }
+
+    // MARK: - Fan-out multi-workspace
+
+    private struct WorkspaceOutcome {
+        let engine: WorkspaceEngine
+        let result: Result<Void, SlackError>
+        var isSuccess: Bool {
+            if case .success = result { return true }
+            return false
+        }
+    }
+
+    /// Fan-out con aislamiento de fallos: lanza la operación en todos los
+    /// motores dados, agrega en main y emite UN evento diagnóstico por
+    /// workspace fallido. `operation` MUST completar exactamente una vez.
+    private func fanOut(
+        engines: [WorkspaceEngine],
+        operation: @escaping (WorkspaceEngine, @escaping (Result<Void, SlackError>) -> Void) -> Void,
+        diagnosticCode: SlackWorkspaceDiagnosticEvent.Code,
+        emitDiagnostics: Bool = true,
+        completion: @escaping ([WorkspaceOutcome]) -> Void
+    ) {
+        guard !engines.isEmpty else {
+            DispatchQueue.main.async { completion([]) }
+            return
+        }
+        let lock = NSLock()
+        var outcomes: [WorkspaceOutcome] = []
+        let group = DispatchGroup()
+        for engine in engines {
+            group.enter()
+            operation(engine) { result in
+                lock.lock()
+                outcomes.append(WorkspaceOutcome(engine: engine, result: result))
+                lock.unlock()
+                group.leave()
+            }
+        }
+        group.notify(queue: .main) { [weak self] in
+            guard let self else { completion([]); return }
+            if emitDiagnostics {
+                for outcome in outcomes where !outcome.isSuccess {
+                    self.emitWorkspaceDiagnosticEvent(
+                        SlackWorkspaceDiagnosticEvent(
+                            workspaceId: outcome.engine.metadata.id,
+                            workspaceName: outcome.engine.metadata.name,
+                            code: diagnosticCode
+                        )
+                    )
+                }
+            }
+            completion(outcomes)
+        }
+    }
+
+    /// multi-workspace-slack: fallo por workspace con el patrón de
+    /// `callPresenceEventSink` — os_log + sink opcional, entrega en main.
+    /// Sin tokens ni status text: solo id/nombre/código.
+    private func emitWorkspaceDiagnosticEvent(_ event: SlackWorkspaceDiagnosticEvent) {
+        Logger.callDetection.info("Workspace diagnostic \(event.code.rawValue) workspace=\(event.workspaceName)")
+        let sink = workspaceDiagnosticEventSink
+        DispatchQueue.main.async { sink?(event) }
     }
 
     // MARK: - Public API
@@ -112,14 +243,14 @@ class SlackService {
         let maskedToken = maskedToken(token)
         logger.info(
             "setSlackFocusStatus called. isEnabled=\(self.isEnabled), " +
-                "token=\(maskedToken), text=\(text), " +
+                "token=\(maskedToken), workspaces=\(self.engines.count), text=\(text), " +
                 "emoji=\(emoji), workspaceEmojisLoaded=\(self.workspaceEmojiCodes.count)"
         )
         guard isEnabled else {
             logger.info("Skipping setSlackFocusStatus because Slack integration is disabled")
             return
         }
-        guard let token else {
+        guard !engines.isEmpty else {
             logger.error("Skipping setSlackFocusStatus because no Slack token is configured")
             connectionError = "No Slack token configured"
             isConnected = false
@@ -134,47 +265,56 @@ class SlackService {
             profile["status_expiration"] = "\(expirationTimestamp)"
         }
 
-        guard let request = SlackStatusService.makeSlackRequest(url: SlackService.profileSetURL, token: token, formFields: [
-            "profile": SlackStatusService.encodedJSONString(for: profile)
-        ]) else {
-            connectionError = "Failed to prepare Slack status request"
-            isConnected = false
-            return
-        }
-
-        performSlackRequest(request) { [weak self] data, response, error in
-            DispatchQueue.main.async {
-                if let error = error {
-                    let errorType = SlackService.categorizeNetworkError(error)
-                    self?.connectionError = errorType
-                    self?.lastActionMessage = "Slack status request failed"
-                    self?.isConnected = false
-                    self?.logger.error("Slack setSlackFocusStatus request failed: \(error.localizedDescription), categorized as: \(errorType)")
+        let url = SlackService.profileSetURL
+        fanOut(
+            engines: engines,
+            operation: { engine, done in
+                guard let token = engine.token, !token.isEmpty,
+                      let request = SlackStatusService.makeSlackRequest(
+                          url: url,
+                          token: token,
+                          formFields: ["profile": SlackStatusService.encodedJSONString(for: profile)]
+                      ) else {
+                    done(.failure(.unknown(statusCode: -1, slackError: "request_build_failed")))
                     return
                 }
-
-                let statusCode = (response as? HTTPURLResponse)?.statusCode ?? -1
-                guard let json = self?.decodeSlackResponseBody(data) else {
-                    self?.connectionError = "Invalid response from Slack"
-                    self?.lastActionMessage = "Slack status request failed"
-                    self?.isConnected = false
-                    return
+                engine.client.perform(request) { data, response, error in
+                    if let error {
+                        done(.failure(SlackError.network(underlying: error)))
+                        return
+                    }
+                    let statusCode = (response as? HTTPURLResponse)?.statusCode ?? -1
+                    guard let data,
+                          let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                        done(.failure(.decoding))
+                        return
+                    }
+                    let responseOK: Bool = json["ok"] as? Bool ?? false
+                    if responseOK && (200...299).contains(statusCode) {
+                        done(.success(()))
+                    } else {
+                        let errorMsg: String = json["error"] as? String ?? "Unknown error"
+                        done(.failure(.unknown(statusCode: statusCode, slackError: errorMsg)))
+                    }
                 }
-
-                let responseOK: Bool = json["ok"] as? Bool ?? false
-                if responseOK && (200...299).contains(statusCode) {
-                    self?.isConnected = true
-                    self?.connectionError = nil
-                    self?.lastStatusText = text
-                    self?.lastActionMessage = "Slack focus status updated"
-                } else {
-                    let errorMsg: String = json["error"] as? String ?? "Unknown error"
-                    let userFriendlyError = SlackService.userFriendlyError(for: statusCode, slackError: errorMsg)
-                    self?.connectionError = userFriendlyError
-                    self?.lastActionMessage = "Slack status request failed"
-                    self?.isConnected = false
-                    self?.logger.error("Slack setSlackFocusStatus failed. httpStatus=\(statusCode), error=\(errorMsg), userMessage=\(userFriendlyError)")
+            },
+            diagnosticCode: .statusFailed
+        ) { [weak self] outcomes in
+            guard let self else { return }
+            let primaryOutcome = outcomes.first { $0.engine.metadata.isPrimary } ?? outcomes.first
+            if outcomes.contains(where: \.isSuccess) {
+                self.isConnected = true
+                self.connectionError = nil
+                if primaryOutcome?.isSuccess == true {
+                    self.lastStatusText = text
                 }
+                self.lastActionMessage = "Slack focus status updated"
+            } else {
+                let message = outcomes.first(where: { !$0.isSuccess })?.result.failureMessage ?? "Slack status request failed"
+                self.connectionError = message
+                self.lastActionMessage = "Slack status request failed"
+                self.isConnected = false
+                self.logger.error("Slack setSlackFocusStatus failed. userMessage=\(message)")
             }
         }
     }
@@ -202,13 +342,13 @@ class SlackService {
         completion: ((Result<Void, Error>) -> Void)?
     ) {
         let maskedToken = maskedToken(token)
-        logger.info("setStatus called. isEnabled=\(self.isEnabled), token=\(maskedToken), text=\(text), taskEmoji=\(taskEmoji ?? "nil"), fallbackEmoji=\(fallbackEmoji ?? "nil"), expirationTimestamp=\(expirationTimestamp)")
+        logger.info("setStatus called. isEnabled=\(self.isEnabled), token=\(maskedToken), workspaces=\(self.engines.count), text=\(text), taskEmoji=\(taskEmoji ?? "nil"), fallbackEmoji=\(fallbackEmoji ?? "nil"), expirationTimestamp=\(expirationTimestamp)")
         guard isEnabled else {
             logger.info("Skipping setStatus because Slack integration is disabled")
             completion?(.failure(SlackRequestError(message: "Slack integration is disabled")))
             return
         }
-        guard let token else {
+        guard !engines.isEmpty else {
             logger.error("Skipping setStatus because no Slack token is configured")
             connectionError = "No Slack token configured"
             isConnected = false
@@ -232,41 +372,54 @@ class SlackService {
             "status_emoji": statusEmoji,
             "status_expiration": "\(effectiveExpiration)"
         ]
+        // 6.1: remember what Focally set — restore only ever runs while this
+        // exact status is still live on the profile (per workspace).
+        let snapshot = SlackStatusSnapshot(
+            statusText: effectiveText,
+            statusEmoji: statusEmoji,
+            statusExpiration: effectiveExpiration
+        )
 
-        statusService.setProfile(profile: profile, token: token) { [weak self] result in
-            DispatchQueue.main.async {
-                guard let self else { return }
-                switch result {
-                case .failure(let error):
-                    let message = error.displayMessage
-                    self.connectionError = message
-                    self.isConnected = false
-                    self.logger.error("Slack setStatus failed. userMessage=\(message)")
-                    completion?(.failure(SlackRequestError(message: message)))
-                case .success:
-                    self.isConnected = true
-                    self.connectionError = nil
-                    self.lastStatusText = effectiveText
-                    // 6.1: remember what Focally set — restore only ever runs
-                    // while this exact status is still live on the profile.
-                    self.focallySetStatus = SlackStatusSnapshot(
-                        statusText: effectiveText,
-                        statusEmoji: statusEmoji,
-                        statusExpiration: effectiveExpiration
-                    )
-                    self.logger.info("Slack status set successfully: \(statusEmoji) \(effectiveText)")
-                    completion?(.success(()))
+        fanOut(
+            engines: engines,
+            operation: { engine, done in
+                engine.statusService.setProfile(profile: profile, token: engine.token ?? "") { result in
+                    done(result)
                 }
+            },
+            diagnosticCode: .statusFailed
+        ) { [weak self] outcomes in
+            guard let self else { return }
+            let primaryOutcome = outcomes.first { $0.engine.metadata.isPrimary } ?? outcomes.first
+            if outcomes.contains(where: \.isSuccess) {
+                self.isConnected = true
+                self.connectionError = nil
+                if primaryOutcome?.isSuccess == true {
+                    self.lastStatusText = effectiveText
+                    self.focallySetStatus = snapshot
+                }
+                for outcome in outcomes where outcome.isSuccess {
+                    self.focallySetStatusByWorkspace[outcome.engine.metadata.id] = snapshot
+                }
+                self.logger.info("Slack status set successfully: \(statusEmoji) \(effectiveText)")
+                completion?(.success(()))
+            } else {
+                let message = outcomes.first(where: { !$0.isSuccess })?.result.failureMessage ?? "No Slack token configured"
+                self.connectionError = message
+                self.isConnected = false
+                self.logger.error("Slack setStatus failed. userMessage=\(message)")
+                completion?(.failure(SlackRequestError(message: message)))
             }
         }
     }
 
     func clearStatus() {
-        clearStatus(attempt: 1)
+        clearStatus(attempt: 1, targets: nil)
     }
 
     /// call-reliability 4.4: `clearStatus` retries with a short backoff (≥2
-    /// attempts) on network/rate-limit failure before giving up.
+    /// attempts) on network/rate-limit failure before giving up — solo sobre
+    /// los workspaces que fallaron (aislamiento).
     static let clearStatusMaxAttempts = 2
     static let clearStatusRetryDelaySeconds: TimeInterval = 2
     /// 4.4: injectable backoff sleep between clearStatus retries (tests zero it).
@@ -286,7 +439,7 @@ class SlackService {
         DispatchQueue.main.async { sink?(event) }
     }
 
-    private func clearStatus(attempt: Int) {
+    private func clearStatus(attempt: Int, targets: [WorkspaceEngine]?) {
         let maskedToken = maskedToken(token)
         logger.info("clearStatus called. isEnabled=\(self.isEnabled), token=\(maskedToken), attempt=\(attempt)")
         // slack-clear-fallback: a clear was requested — visible even when the
@@ -298,7 +451,8 @@ class SlackService {
             logger.info("Skipping clearStatus because Slack integration is disabled")
             return
         }
-        guard let token else {
+        let active = targets ?? engines
+        guard !active.isEmpty else {
             logger.error("Skipping clearStatus because no Slack token is configured")
             return
         }
@@ -307,34 +461,52 @@ class SlackService {
             "status_text": "",
             "status_emoji": ""
         ]
-
-        statusService.setProfile(profile: profile, token: token) { [weak self] result in
-            DispatchQueue.main.async {
-                guard let self else { return }
-                switch result {
-                case .failure(let error):
-                    self.logger.error("Slack clearStatus failed. userMessage=\(error.displayMessage), attempt=\(attempt)")
-                    if attempt < Self.clearStatusMaxAttempts {
-                        Task { [weak self] in
-                            await self?.clearStatusRetryDelay(Self.clearStatusRetryDelaySeconds)
-                            self?.clearStatus(attempt: attempt + 1)
-                        }
-                    } else {
-                        // slack-clear-fallback: all attempts failed — the call
-                        // status may still be pinned on the profile.
-                        self.emitCallPresenceEvent(.slackClearFailed)
-                    }
-                case .success:
-                    self.lastStatusText = nil
-                    // 6.1: an empty profile is still a status Focally owns —
-                    // restore is allowed from here.
-                    self.focallySetStatus = SlackStatusSnapshot(
-                        statusText: "",
-                        statusEmoji: "",
-                        statusExpiration: nil
-                    )
-                    self.logger.info("Slack status cleared")
+        let isLastAttempt = attempt >= Self.clearStatusMaxAttempts
+        fanOut(
+            engines: active,
+            operation: { engine, done in
+                engine.statusService.setProfile(profile: profile, token: engine.token ?? "") { result in
+                    done(result)
                 }
+            },
+            diagnosticCode: .clearFailed,
+            // los fallos de intentos intermedios se reintentan; el evento
+            // diagnóstico por workspace se emite solo al agotar intentos.
+            emitDiagnostics: isLastAttempt
+        ) { [weak self] outcomes in
+            guard let self else { return }
+            let failures = outcomes.filter { !$0.isSuccess }
+            let primaryOutcome = outcomes.first { $0.engine.metadata.isPrimary } ?? outcomes.first
+            if failures.isEmpty {
+                self.lastStatusText = nil
+                // 6.1: an empty profile is still a status Focally owns —
+                // restore is allowed from here.
+                let clearedSnapshot = SlackStatusSnapshot(statusText: "", statusEmoji: "", statusExpiration: nil)
+                for outcome in outcomes {
+                    self.focallySetStatusByWorkspace[outcome.engine.metadata.id] = clearedSnapshot
+                }
+                if primaryOutcome?.isSuccess == true {
+                    self.focallySetStatus = clearedSnapshot
+                }
+                self.logger.info("Slack status cleared")
+            } else if !isLastAttempt {
+                let failedEngines = failures.map { $0.engine }
+                Task { [weak self] in
+                    await self?.clearStatusRetryDelay(Self.clearStatusRetryDelaySeconds)
+                    self?.clearStatus(attempt: attempt + 1, targets: failedEngines)
+                }
+            } else {
+                // slack-clear-fallback: all attempts failed — the call status
+                // may still be pinned on that workspace's profile.
+                let clearedSnapshot = SlackStatusSnapshot(statusText: "", statusEmoji: "", statusExpiration: nil)
+                for outcome in outcomes where outcome.isSuccess {
+                    self.focallySetStatusByWorkspace[outcome.engine.metadata.id] = clearedSnapshot
+                }
+                if primaryOutcome?.isSuccess == true {
+                    self.focallySetStatus = clearedSnapshot
+                    self.lastStatusText = nil
+                }
+                self.emitCallPresenceEvent(.slackClearFailed)
             }
         }
     }
@@ -362,26 +534,38 @@ class SlackService {
         token.hasPrefix("xoxp-")
     }
 
-    /// The status currently saved for restore (the user's own status at call start).
+    /// The status currently saved for restore (the user's own status at call
+    /// start) — scoped al workspace primario (multi-workspace-slack).
     private(set) var savedStatusSnapshot: SlackStatusSnapshot?
     /// The status Focally itself last set ("" / "" once cleared). Restore only
     /// runs while the live profile still matches this — a manual mid-call
-    /// change by the user is never overwritten.
+    /// change by the user is never overwritten. Scoped al primario; el estado
+    /// completo vive en `savedSnapshotsByWorkspace`/`focallySetStatusByWorkspace`.
     private(set) var focallySetStatus: SlackStatusSnapshot?
+    /// Snapshots por workspace (multi-workspace-slack): la clave es el id.
+    private var savedSnapshotsByWorkspace: [String: SlackStatusSnapshot] = [:]
+    private var focallySetStatusByWorkspace: [String: SlackStatusSnapshot] = [:]
 
-    /// 6.1: fetch and remember the current status before Focally overwrites it.
+    /// 6.1: fetch and remember the current status before Focally overwrites
+    /// it — de TODOS los workspaces (fan-out).
     func saveCurrentStatus(completion: ((SlackStatusSnapshot?) -> Void)? = nil) {
-        fetchCurrentProfile { [weak self] snapshot in
-            DispatchQueue.main.async {
-                self?.savedStatusSnapshot = snapshot
+        fetchCurrentProfiles { [weak self] fetched in
+            guard let self else {
+                completion?(nil)
+                return
+            }
+            for (engine, snapshot) in fetched {
+                self.savedSnapshotsByWorkspace[engine.metadata.id] = snapshot
                 // slack-clear-fallback: a nil snapshot must never be silent
                 // again — restore at presence end would otherwise abort with
                 // nothing to restore to (this is the v0.14.6 root cause).
                 if snapshot == nil {
-                    self?.logger.error("Slack status save failed: no snapshot captured (fetch error, disabled, or no token) — restore at presence end will fall back to clearing")
+                    self.logger.error("Slack status save failed for workspace \(engine.metadata.name): no snapshot captured (fetch error, disabled, or no token) — restore at presence end will fall back to clearing")
                 }
-                completion?(snapshot)
             }
+            let primaryId = self.primaryEngine?.metadata.id
+            self.savedStatusSnapshot = fetched.first { $0.0.metadata.id == primaryId }?.1
+            completion?(self.savedStatusSnapshot)
         }
     }
 
@@ -390,7 +574,10 @@ class SlackService {
     static let restoreFetchRetryDelaySeconds: TimeInterval = 2
 
     /// 6.1: restore the saved status, but ONLY if the live profile is still the
-    /// status Focally set (check before restore).
+    /// status Focally set (check before restore) — per workspace. La agregación
+    /// respeta la semántica single-workspace: mismatch manual en cualquier
+    /// workspace → `.keptManualStatus` (pausa del sync); el resto según
+    /// `aggregateRestoreOutcome`.
     ///
     /// slack-clear-fallback: every exit path is logged and every failure path
     /// EXCEPT a genuine manual mismatch falls back to `clearStatus()` — a
@@ -398,7 +585,8 @@ class SlackService {
     /// `clearedAsFallback` both mean "Focally's status is no longer expected
     /// on the profile".
     func restoreSavedStatus(completion: ((SlackStatusRestoreOutcome) -> Void)? = nil) {
-        guard let saved = savedStatusSnapshot else {
+        let active = engines
+        guard !active.isEmpty, !savedSnapshotsByWorkspace.isEmpty else {
             // The user's own status was never captured (the save at presence
             // start failed) — restoring is impossible; the live profile holds
             // Focally's call status, so clearing it is the correct action.
@@ -407,31 +595,84 @@ class SlackService {
             completion?(.clearedAsFallback)
             return
         }
-        fetchCurrentProfile { [weak self] current in
+        let lock = NSLock()
+        var outcomes: [SlackStatusRestoreOutcome] = []
+        let group = DispatchGroup()
+        for engine in active {
+            group.enter()
+            restoreWorkspace(engine) { outcome in
+                lock.lock()
+                outcomes.append(outcome)
+                lock.unlock()
+                group.leave()
+            }
+        }
+        group.notify(queue: .main) { [weak self] in
+            guard let self else {
+                completion?(.unavailable)
+                return
+            }
+            let aggregate = Self.aggregateRestoreOutcome(outcomes)
+            self.logger.info("Slack status restore finished for \(outcomes.count) workspace(s): \(aggregate)")
+            completion?(aggregate)
+        }
+    }
+
+    /// Agregación multi-workspace: prioridad mismatch manual > todos
+    /// restaurados > todos indisponibles > fallback a clear.
+    static func aggregateRestoreOutcome(_ outcomes: [SlackStatusRestoreOutcome]) -> SlackStatusRestoreOutcome {
+        if outcomes.contains(.keptManualStatus) {
+            return .keptManualStatus
+        }
+        if outcomes.allSatisfy({ $0 == .restored }) {
+            return .restored
+        }
+        if outcomes.allSatisfy({ $0 == .unavailable }) {
+            return .unavailable
+        }
+        return .clearedAsFallback
+    }
+
+    /// Restore de UN workspace — espejo de la lógica single-workspace
+    /// (fetch con retry único, mismatch manual se respeta, fallo de
+    /// escritura cae a clear).
+    private func restoreWorkspace(
+        _ engine: WorkspaceEngine,
+        retriedFetch: Bool = false,
+        completion: @escaping (SlackStatusRestoreOutcome) -> Void
+    ) {
+        guard let saved = savedSnapshotsByWorkspace[engine.metadata.id] else {
+            logger.warning("Slack status restore: no saved snapshot for workspace \(engine.metadata.name); falling back to clearStatus")
+            clearStatus(attempt: 1, targets: [engine])
+            completion(.clearedAsFallback)
+            return
+        }
+        fetchCurrentProfile(engine: engine) { [weak self] current in
             DispatchQueue.main.async {
-                guard let self else { completion?(.unavailable); return }
-                self.finishRestore(saved: saved, current: current, retriedFetch: false, completion: completion)
+                guard let self else { completion(.unavailable); return }
+                self.finishRestoreWorkspace(engine, saved: saved, current: current, retriedFetch: retriedFetch, completion: completion)
             }
         }
     }
 
-    /// slack-clear-fallback: shared tail of restoreSavedStatus after the
+    /// slack-clear-fallback: shared tail of the workspace restore after the
     /// (possibly retried) profile fetch. `current == nil` means the fetch
     /// failed — it is NOT a manual mismatch (a mismatch needs a real value).
-    private func finishRestore(
+    private func finishRestoreWorkspace(
+        _ engine: WorkspaceEngine,
         saved: SlackStatusSnapshot,
         current: SlackStatusSnapshot?,
         retriedFetch: Bool,
-        completion: ((SlackStatusRestoreOutcome) -> Void)?
+        completion: @escaping (SlackStatusRestoreOutcome) -> Void
     ) {
         if current == nil, !retriedFetch {
-            logger.error("Slack status restore: current profile fetch failed; retrying once after \(Int(Self.restoreFetchRetryDelaySeconds))s")
+            logger.error("Slack status restore: current profile fetch failed (workspace \(engine.metadata.name)); retrying once after \(Int(Self.restoreFetchRetryDelaySeconds))s")
             Task { [weak self] in
                 await self?.clearStatusRetryDelay(Self.restoreFetchRetryDelaySeconds)
-                self?.fetchCurrentProfile { [weak self] current in
+                self?.fetchCurrentProfile(engine: engine) { [weak self] current in
                     DispatchQueue.main.async {
-                        guard let self else { completion?(.unavailable); return }
-                        self.finishRestore(saved: saved, current: current, retriedFetch: true, completion: completion)
+                        guard let self else { completion(.unavailable); return }
+                        self.finishRestoreWorkspace(engine, saved: saved, current: current, retriedFetch: true, completion: completion)
                     }
                 }
             }
@@ -440,19 +681,19 @@ class SlackService {
         if current == nil {
             // Second fetch failure: the live status is almost certainly still
             // Focally's call status — leaving it pinned is the worse failure.
-            logger.error("Slack status restore: profile fetch failed twice; falling back to clearStatus")
-            clearStatus()
-            completion?(.clearedAsFallback)
+            logger.error("Slack status restore: profile fetch failed twice (workspace \(engine.metadata.name)); falling back to clearStatus")
+            clearStatus(attempt: 1, targets: [engine])
+            completion(.clearedAsFallback)
             return
         }
-        guard current == focallySetStatus else {
-            logger.info("Slack status restore skipped: live status was changed after Focally set it; keeping the user's status")
-            completion?(.keptManualStatus)
+        guard current == focallySetStatusByWorkspace[engine.metadata.id] else {
+            logger.info("Slack status restore skipped: live status was changed after Focally set it (workspace \(engine.metadata.name)); keeping the user's status")
+            completion(.keptManualStatus)
             return
         }
-        guard let token else {
-            logger.error("Slack status restore failed: no Slack token configured")
-            completion?(.unavailable)
+        guard let token = engine.token, !token.isEmpty else {
+            logger.error("Slack status restore failed: no token for workspace \(engine.metadata.name)")
+            completion(.unavailable)
             return
         }
         var profile = [
@@ -462,59 +703,105 @@ class SlackService {
         if let expiration = saved.statusExpiration {
             profile["status_expiration"] = "\(expiration)"
         }
-        statusService.setProfile(profile: profile, token: token) { result in
+        engine.statusService.setProfile(profile: profile, token: token) { [weak self] result in
             DispatchQueue.main.async {
+                guard let self else { completion(.unavailable); return }
                 switch result {
                 case .failure(let error):
                     // The live profile was just verified to hold Focally's
                     // call status; the restore write failed — clear rather
                     // than leave "In a call" pinned (clearStatus retries).
-                    self.logger.error("Slack status restore failed. userMessage=\(error.displayMessage); falling back to clearStatus")
-                    self.clearStatus()
-                    completion?(.clearedAsFallback)
+                    self.logger.error("Slack status restore failed (workspace \(engine.metadata.name)). userMessage=\(error.displayMessage); falling back to clearStatus")
+                    self.emitWorkspaceDiagnosticEvent(
+                        SlackWorkspaceDiagnosticEvent(
+                            workspaceId: engine.metadata.id,
+                            workspaceName: engine.metadata.name,
+                            code: .restoreFailed
+                        )
+                    )
+                    self.clearStatus(attempt: 1, targets: [engine])
+                    completion(.clearedAsFallback)
                 case .success:
-                    self.lastStatusText = saved.statusText.isEmpty ? nil : saved.statusText
-                    self.focallySetStatus = saved
+                    if engine.metadata.isPrimary {
+                        self.lastStatusText = saved.statusText.isEmpty ? nil : saved.statusText
+                        self.focallySetStatus = saved
+                    }
+                    self.focallySetStatusByWorkspace[engine.metadata.id] = saved
                     self.logger.info("Slack status restored: \(saved.statusEmoji) \(saved.statusText)")
-                    completion?(.restored)
+                    completion(.restored)
                 }
             }
         }
     }
 
-    /// 6.2: checks the live profile against the status Focally last set. A
-    /// fetch failure conservatively reports "still live" (no false pause).
+    /// 6.2: checks the live profile against the status Focally last set — en
+    /// TODOS los workspaces (AND). A fetch failure conservatively reports
+    /// "still live" (no false pause).
     func confirmFocallyStatusStillLive(completion: @escaping (Bool) -> Void) {
-        fetchCurrentProfile { [weak self] current in
-            DispatchQueue.main.async {
-                guard let self else { completion(false); return }
-                completion(current == nil || current == self.focallySetStatus)
+        fetchCurrentProfiles { [weak self] fetched in
+            guard let self else { completion(false); return }
+            let live = fetched.allSatisfy { engine, current in
+                current == nil || current == self.focallySetStatusByWorkspace[engine.metadata.id]
             }
+            completion(live)
         }
     }
 
     /// call-reliability 4.3: blocking status clear for the terminate path
-    /// (≤ timeoutSeconds, real URLSession — the process is dying).
+    /// (≤ timeoutSeconds per workspace, real URLSession — the process is dying).
+    /// true solo si TODOS los workspaces conectados quedaron limpiados.
     @discardableResult
     func clearStatusSynchronously(timeoutSeconds: TimeInterval) -> Bool {
-        guard isEnabled, let token else { return false }
-        var request = URLRequest(url: Self.profileSetURL, timeoutInterval: timeoutSeconds)
-        request.httpMethod = "POST"
-        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        request.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
-        request.httpBody = Data(#"{"profile":{"status_text":"","status_emoji":""}}"#.utf8)
-        let semaphore = DispatchSemaphore(value: 0)
-        var ok = false
-        URLSession.shared.dataTask(with: request) { _, response, _ in
-            ok = ((response as? HTTPURLResponse)?.statusCode == 200)
-            semaphore.signal()
-        }.resume()
-        _ = semaphore.wait(timeout: .now() + timeoutSeconds + 0.5)
-        return ok
+        guard isEnabled, !engines.isEmpty else { return false }
+        var allCleared = true
+        for engine in engines {
+            guard let token = engine.token, !token.isEmpty else { continue }
+            var request = URLRequest(url: Self.profileSetURL, timeoutInterval: timeoutSeconds)
+            request.httpMethod = "POST"
+            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+            request.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
+            request.httpBody = Data(#"{"profile":{"status_text":"","status_emoji":""}}"#.utf8)
+            let semaphore = DispatchSemaphore(value: 0)
+            var ok = false
+            URLSession.shared.dataTask(with: request) { _, response, _ in
+                ok = ((response as? HTTPURLResponse)?.statusCode == 200)
+                semaphore.signal()
+            }.resume()
+            _ = semaphore.wait(timeout: .now() + timeoutSeconds + 0.5)
+            if !ok {
+                logger.error("Slack synchronous clear failed for workspace \(engine.metadata.name)")
+            }
+            allCleared = allCleared && ok
+        }
+        return allCleared
     }
 
-    private func fetchCurrentProfile(completion: @escaping (SlackStatusSnapshot?) -> Void) {
-        guard isEnabled, let token else {
+    /// Fan-out de `users.profile.get` por workspace → (engine, snapshot).
+    private func fetchCurrentProfiles(
+        _ completion: @escaping ([(WorkspaceEngine, SlackStatusSnapshot?)]) -> Void
+    ) {
+        let active = engines
+        guard !active.isEmpty else {
+            DispatchQueue.main.async { completion([]) }
+            return
+        }
+        let lock = NSLock()
+        var results: [(WorkspaceEngine, SlackStatusSnapshot?)] = []
+        let group = DispatchGroup()
+        for engine in active {
+            group.enter()
+            fetchCurrentProfile(engine: engine) { snapshot in
+                lock.lock()
+                results.append((engine, snapshot))
+                lock.unlock()
+                group.leave()
+            }
+        }
+        group.notify(queue: .main) { completion(results) }
+    }
+
+    private func fetchCurrentProfile(engine: WorkspaceEngine, completion: @escaping (SlackStatusSnapshot?) -> Void) {
+        guard isEnabled, let token = engine.token, !token.isEmpty else {
             completion(nil)
             return
         }
@@ -522,10 +809,10 @@ class SlackService {
             completion(nil)
             return
         }
-        performSlackRequest(request) { [weak self] data, response, error in
+        engine.client.perform(request) { [weak self] data, response, error in
             guard let self else { completion(nil); return }
             if let error = error {
-                self.logger.error("Slack users.profile.get failed: \(error.localizedDescription)")
+                self.logger.error("Slack users.profile.get failed (workspace \(engine.metadata.name)): \(error.localizedDescription)")
                 completion(nil)
                 return
             }
@@ -535,7 +822,7 @@ class SlackService {
                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   json["ok"] as? Bool == true,
                   let profile = json["profile"] as? [String: Any] else {
-                self.logger.error("Slack users.profile.get returned invalid response. httpStatus=\(statusCode)")
+                self.logger.error("Slack users.profile.get returned invalid response (workspace \(engine.metadata.name)). httpStatus=\(statusCode)")
                 completion(nil)
                 return
             }
@@ -573,8 +860,7 @@ class SlackService {
     private init() {
         self.enabledDefaults = .standard
         self.requestPerformer = nil
-        self.apiClient = SlackAPIClient(now: Date.init)
-        self.statusService = SlackStatusService(client: apiClient)
+        self.makeClient = { SlackAPIClient(now: Date.init) }
         self.emojiUsageRecorder = { statusEmoji in
             // Registrar uso del emoji (async para evitar conflicto con @MainActor)
             Task { @MainActor in
@@ -587,6 +873,10 @@ class SlackService {
         self.clearStatusRetryDelay = { seconds in
             try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
         }
+        // multi-workspace-slack: la primera lectura corre la migración del
+        // ítem legacy `slack-token` al workspace primario.
+        self.workspaceStore = SlackWorkspaceStore()
+        rebuildEngines()
         self.suppressEnabledPersistence = true
         self.isEnabled = UserDefaults.standard.bool(forKey: "slackEnabled")
         self.suppressEnabledPersistence = false
@@ -615,24 +905,50 @@ class SlackService {
         emojiCatalogFreshnessInterval: TimeInterval = 3_600,
         clearStatusRetryDelay: @escaping (TimeInterval) async -> Void = { seconds in
             try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
-        }
+        },
+        workspaceStore: SlackWorkspaceStore? = nil
     ) {
         self.enabledDefaults = enabledDefaults
         self.requestPerformer = requestPerformer
-        self.apiClient = SlackAPIClient(transport: requestPerformer, now: now)
-        self.statusService = SlackStatusService(client: apiClient)
+        self.makeClient = { SlackAPIClient(transport: requestPerformer, now: now) }
         self.emojiUsageRecorder = emojiUsageRecorder
-        self.testTokenOverride = .some(tokenForTesting)
         self.now = now
         self.emojiCatalogFreshnessInterval = emojiCatalogFreshnessInterval
         self.clearStatusRetryDelay = clearStatusRetryDelay
+        if let workspaceStore {
+            // multi-workspace: el store manda (tests de fan-out inyectan
+            // almacén en memoria + defaults aislados).
+            self.workspaceStore = workspaceStore
+            self.testTokenOverride = nil
+            rebuildEngines()
+        } else {
+            self.workspaceStore = nil
+            self.testTokenOverride = .some(tokenForTesting)
+            if let tokenForTesting, !tokenForTesting.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                // Motor sintético único: los tests single-workspace existentes
+                // no tocan ni Keychain ni UserDefaults de workspaces.
+                let client = makeClient()
+                self.engines = [
+                    WorkspaceEngine(
+                        metadata: SlackWorkspaceMetadata(id: "test-override", name: "Test", isPrimary: true),
+                        client: client,
+                        statusService: SlackStatusService(client: client),
+                        token: tokenForTesting
+                    )
+                ]
+            } else {
+                self.engines = []
+            }
+        }
         self.suppressEnabledPersistence = true
         self.isEnabled = enabled
         self.suppressEnabledPersistence = false
     }
 
     func refreshEmojiCatalogIfPossible(force: Bool = false) {
-        guard let token, !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+        // El catálogo sigue siendo del workspace primario (multi-workspace-slack).
+        guard let engine = primaryEngine,
+              let token = engine.token, !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             logger.info("Skipping emoji catalog refresh: no token available")
             workspaceEmojiCodes = []
             workspaceEmojiImageURLs = [:]
@@ -641,7 +957,7 @@ class SlackService {
 
         let timestamp = now()
         let emojiMethod = SlackAPIClient.methodKey(for: Self.emojiListURL)
-        if let blockedUntil = apiClient.blockedUntil(method: emojiMethod), blockedUntil > timestamp {
+        if let blockedUntil = engine.client.blockedUntil(method: emojiMethod), blockedUntil > timestamp {
             connectionError = "Too many requests. Please wait a moment and try again."
             logger.info("Skipping Slack emoji catalog refresh until Retry-After deadline")
             return
@@ -667,7 +983,7 @@ class SlackService {
         }
 
         emojiRefreshInFlight = true
-        performSlackRequest(request) { [weak self] data, response, error in
+        engine.client.perform(request) { [weak self] data, response, error in
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.emojiRefreshInFlight = false
@@ -765,15 +1081,16 @@ class SlackService {
         return EmojiValidator.isValidForSlack(emoji, workspaceEmojis: workspaceEmojiCodes)
     }
 
-    /// Pausa las notificaciones de Slack por X minutos (DND de Slack)
+    /// Pausa las notificaciones de Slack por X minutos (DND de Slack) — en
+    /// TODOS los workspaces conectados (fan-out multi-workspace-slack).
     /// - Parameter minutes: Duración en minutos para pausar notificaciones
     func setSlackDNDSnooze(minutes: Int) {
         guard self.isEnabled else {
             logger.warning("Skipping setSlackDNDSnooze: Slack is disabled (isEnabled=\(self.isEnabled))")
             return
         }
-        
-        guard let token = self.token, !token.isEmpty else {
+
+        guard !engines.isEmpty else {
             logger.warning("Skipping setSlackDNDSnooze: No token available")
             connectionError = "No Slack token configured"
             isConnected = false
@@ -781,48 +1098,54 @@ class SlackService {
         }
 
         let numMinutes = max(1, minutes)
-        logger.info("Setting Slack DND snooze for \(numMinutes) minutes (token length: \(token.count))")
+        logger.info("Setting Slack DND snooze for \(numMinutes) minutes on \(engines.count) workspace(s)")
 
-        guard let request = SlackStatusService.makeSlackRequest(url: dndSetSnoozeURL, token: token, formFields: [
-            "num_minutes": "\(numMinutes)"
-        ]) else {
-            connectionError = "Failed to prepare Slack DND snooze request"
-            isConnected = false
-            return
-        }
-
-        performSlackRequest(request) { [weak self] data, response, error in
-            DispatchQueue.main.async {
-                if let error = error {
-                    let errorType = SlackService.categorizeNetworkError(error)
-                    self?.connectionError = errorType
-                    self?.lastActionMessage = "Slack DND snooze failed"
-                    self?.isConnected = false
-                    self?.logger.error("Slack setSlackDNDSnooze request failed: \(error.localizedDescription), categorized as: \(errorType)")
+        let url = dndSetSnoozeURL
+        fanOut(
+            engines: engines,
+            operation: { engine, done in
+                guard let token = engine.token, !token.isEmpty,
+                      let request = SlackStatusService.makeSlackRequest(
+                          url: url,
+                          token: token,
+                          formFields: ["num_minutes": "\(numMinutes)"]
+                      ) else {
+                    done(.failure(.unknown(statusCode: -1, slackError: "request_build_failed")))
                     return
                 }
-
-                let statusCode = (response as? HTTPURLResponse)?.statusCode ?? -1
-                guard let json = self?.decodeSlackResponseBody(data) else {
-                    self?.connectionError = "Invalid response from Slack"
-                    self?.lastActionMessage = "Slack DND snooze failed"
-                    self?.isConnected = false
-                    return
+                engine.client.perform(request) { data, response, error in
+                    if let error {
+                        done(.failure(SlackError.network(underlying: error)))
+                        return
+                    }
+                    let statusCode = (response as? HTTPURLResponse)?.statusCode ?? -1
+                    guard let data,
+                          let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                        done(.failure(.decoding))
+                        return
+                    }
+                    let responseOK: Bool = json["ok"] as? Bool ?? false
+                    if responseOK && (200...299).contains(statusCode) {
+                        done(.success(()))
+                    } else {
+                        let errorMsg: String = json["error"] as? String ?? "Unknown error"
+                        done(.failure(.unknown(statusCode: statusCode, slackError: errorMsg)))
+                    }
                 }
-
-                let responseOK: Bool = json["ok"] as? Bool ?? false
-                if responseOK && (200...299).contains(statusCode) {
-                    self?.connectionError = nil
-                    self?.lastActionMessage = "Slack notifications paused"
-                    self?.logger.info("Slack DND snooze set successfully for \(numMinutes) minutes")
-                } else {
-                    let errorMsg: String = json["error"] as? String ?? "Unknown error"
-                    let userFriendlyError = SlackService.userFriendlyError(for: statusCode, slackError: errorMsg)
-                    self?.connectionError = userFriendlyError
-                    self?.lastActionMessage = "Slack DND snooze failed: \(userFriendlyError)"
-                    self?.isConnected = false
-                    self?.logger.error("Slack setSlackDNDSnooze failed. httpStatus=\(statusCode), error=\(errorMsg), userMessage=\(userFriendlyError)")
-                }
+            },
+            diagnosticCode: .dndFailed
+        ) { [weak self] outcomes in
+            guard let self else { return }
+            if outcomes.contains(where: \.isSuccess) {
+                self.connectionError = nil
+                self.lastActionMessage = "Slack notifications paused"
+                self.logger.info("Slack DND snooze set successfully for \(numMinutes) minutes")
+            } else {
+                let message = outcomes.first(where: { !$0.isSuccess })?.result.failureMessage ?? "Unknown error"
+                self.connectionError = message
+                self.lastActionMessage = "Slack DND snooze failed: \(message)"
+                self.isConnected = false
+                self.logger.error("Slack setSlackDNDSnooze failed. userMessage=\(message)")
             }
         }
     }
@@ -839,7 +1162,7 @@ class SlackService {
 
         logger.info("validateToken called. token=\(self.maskedToken(token))")
 
-        statusService.validateToken(token) { [weak self] result in
+        statusServiceForValidation.validateToken(token) { [weak self] result in
             DispatchQueue.main.async {
                 guard let self else { return }
                 switch result {
@@ -856,6 +1179,14 @@ class SlackService {
                             self.isConnected = true
                             self.connectionError = nil
                             self.connectionTestState = .success("Connected ✓")
+                            // multi-workspace-slack: el nombre real del equipo
+                            // reported by auth.test refresca el nombre del primario.
+                            if let workspaceStore = self.workspaceStore,
+                               let primary = workspaceStore.primaryWorkspace,
+                               let teamName = outcome.teamName, !teamName.isEmpty {
+                                workspaceStore.renameWorkspace(id: primary.id, name: teamName)
+                                self.rebuildEngines()
+                            }
                             self.refreshEmojiCatalogIfPossible()
                             self.logger.info("Slack auth.test succeeded for a user token")
                             completion?(true)
@@ -878,6 +1209,41 @@ class SlackService {
                 }
             }
         }
+    }
+
+    /// multi-workspace-slack: valida un token candidato SIN persistirlo
+    /// (flujo de alta de workspace). Devuelve el nombre del equipo (`team`)
+    /// que reporta `auth.test` cuando el token es válido.
+    func validateWorkspaceToken(
+        _ candidateToken: String,
+        completion: @escaping (Result<String?, SlackError>) -> Void
+    ) {
+        statusServiceForValidation.validateToken(candidateToken) { result in
+            DispatchQueue.main.async {
+                switch result {
+                case .failure(let error):
+                    completion(.failure(error))
+                case .success(let outcome):
+                    if outcome.ok {
+                        completion(.success(outcome.teamName))
+                    } else {
+                        let slackError = outcome.slackError ?? "invalid_token"
+                        completion(.failure(.unknown(statusCode: outcome.httpStatus, slackError: slackError)))
+                    }
+                }
+            }
+        }
+    }
+
+    /// El `SlackStatusService` del motor primario para validaciones
+    /// (auth.test) — usa el mismo client/gate que el resto del primario.
+    private var statusServiceForValidation: SlackStatusService {
+        if let primaryEngine {
+            return primaryEngine.statusService
+        }
+        // Sin workspaces: un cliente efímero (el guard de token manda en el caller).
+        let client = makeClient()
+        return SlackStatusService(client: client)
     }
 
     private func normalizedStatusEmoji(in text: String, taskEmoji: String?, fallbackEmoji: String?) -> String {
@@ -941,10 +1307,6 @@ class SlackService {
         character.unicodeScalars.contains { scalar in
             scalar.properties.isEmojiPresentation || scalar.properties.isEmoji
         }
-    }
-
-    private func performSlackRequest(_ request: URLRequest, completion: @escaping (Data?, URLResponse?, Error?) -> Void) {
-        apiClient.perform(request, completion: completion)
     }
 
     private func decodeSlackResponseBody(_ data: Data?) -> [String: Any]? {
@@ -1036,4 +1398,15 @@ private struct SlackRequestError: LocalizedError {
     let message: String
 
     var errorDescription: String? { message }
+}
+
+private extension Result where Success == Void, Failure == SlackError {
+    var failureMessage: String {
+        switch self {
+        case .failure(let error):
+            return error.displayMessage
+        case .success:
+            return "Unknown error"
+        }
+    }
 }
