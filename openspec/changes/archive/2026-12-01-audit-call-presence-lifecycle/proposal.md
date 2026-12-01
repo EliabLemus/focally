@@ -47,3 +47,7 @@ Antes de ampliar heurísticas de calendario o CoreAudio, hay que comprobar y cer
 ## Relación con cambios existentes
 
 `calendar-first-call-detection` ya existe como borrador no versionado y propone una expansión amplia de señales y calendario. Este change lo antecede: no se debe implementar aquel borrador mientras no exista evidencia de que el ciclo actual señal → efectos → cierre funciona de extremo a extremo. Al cerrar esta auditoría, sus resultados podrán incorporarse como delta de aquel cambio o reemplazar sus requisitos que ya no sean válidos.
+
+## Reconciliation (2026-12-01)
+
+La premisa de la sección anterior quedó invertida por la historia real: `calendar-first-call-detection` se shipeó como v0.14.0 (2026-11-13) ANTES de que esta auditoría terminara — que corrió distribuida en v0.14.1 (contrato push, attach del sessionController, eventos públicos), v0.14.3 (diagnóstico in-app) y v0.14.5–0.14.7 (sentinela VAD, clear fallback, códigos `slack.clear:*`). El ciclo señal → efectos → cierre quedó validado E2E por el owner el 2026-12-01. La condición "no implementar aquel borrador" es histórica; los requisitos vivos de este change se cerraron y se absorben como deltas del change archivado (ver `specs/call-presence-lifecycle/spec.md` §Reconciliation y el review `review-v0.14.5-7.md`).

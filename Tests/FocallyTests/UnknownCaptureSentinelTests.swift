@@ -158,6 +158,47 @@ final class UnknownCaptureSentinelTests {
         #expect(!SystemCallProcessAttributor.anyInputDeviceRunning(reader: reader))
     }
 
+    // MARK: - Belt VAD sampling across ALL input devices
+
+    /// Two input devices: voice on the SECOND (headset) while the first
+    /// (built-in) stays silent must keep the belt re-armed — sampling only
+    /// the first device would expire a live sentinel-only call.
+    private func twoInputDeviceReader(voiceOnSecond: UInt32?, vadOnFirst: UInt32?) -> FakeAudioPropertyReader {
+        let reader = FakeAudioPropertyReader()
+        let firstDevice: AudioObjectID = 70
+        let secondDevice: AudioObjectID = 80
+        reader.lists[key(system, kAudioHardwarePropertyDevices, .global)] = [firstDevice, secondDevice]
+        reader.lists[key(firstDevice, kAudioDevicePropertyStreams, .input)] = [71]
+        reader.lists[key(secondDevice, kAudioDevicePropertyStreams, .input)] = [81]
+        if let vadOnFirst {
+            reader.values[key(firstDevice, kAudioDevicePropertyVoiceActivityDetectionEnable, .input)] = 1
+            reader.values[key(firstDevice, kAudioDevicePropertyVoiceActivityDetectionState, .input)] = vadOnFirst
+        }
+        if let voiceOnSecond {
+            reader.values[key(secondDevice, kAudioDevicePropertyVoiceActivityDetectionEnable, .input)] = 1
+            reader.values[key(secondDevice, kAudioDevicePropertyVoiceActivityDetectionState, .input)] = voiceOnSecond
+        }
+        return reader
+    }
+
+    @Test("voice on a non-first input device still counts as input activity")
+    func voiceOnSecondInputDeviceIsDetected() {
+        let reader = twoInputDeviceReader(voiceOnSecond: 1, vadOnFirst: 0)
+        #expect(SystemCallProcessAttributor.anyInputDeviceVoiceDetected(reader: reader) == true)
+    }
+
+    @Test("silent first device with VAD, second without VAD → quiet input")
+    func silentFirstDeviceWithVadReportsQuiet() {
+        let reader = twoInputDeviceReader(voiceOnSecond: nil, vadOnFirst: 0)
+        #expect(SystemCallProcessAttributor.anyInputDeviceVoiceDetected(reader: reader) == false)
+    }
+
+    @Test("no device implements VAD → probe unavailable, belt skipped")
+    func noVadAnywhereIsUnavailable() {
+        let reader = twoInputDeviceReader(voiceOnSecond: nil, vadOnFirst: nil)
+        #expect(SystemCallProcessAttributor.anyInputDeviceVoiceDetected(reader: reader) == nil)
+    }
+
     // MARK: - Process-level attribution (kept: process truth decides)
 
     @Test("process running input without a bundle id still yields the sentinel")

@@ -48,6 +48,10 @@ final class DNDReliabilityService {
         case deactivationRetryScheduled(attempt: Int, delaySeconds: TimeInterval)
         /// call-reliability 4.1: a retry deactivating DND was verified externally.
         case deactivationRetrySucceeded
+        /// slack-presence-sync 6.4: launch reconcile found a persisted
+        /// ownership marker with Focus still active and no restored focus
+        /// session — the standard deactivation path was started.
+        case launchOrphanReconciled
     }
 
     /// 4.1: backoff schedule for failed de-escalation — ≥3 attempts, first ≤10 s.
@@ -93,11 +97,19 @@ final class DNDReliabilityService {
         case external
     }
 
+    /// slack-presence-sync 6.4: persisted marker so a relaunch (crash/kill
+    /// during a call) can tell Focally's DND residue from the user's manual
+    /// Focus, which never sets it. Written by the ledger, consumed exactly
+    /// once per launch by `reconcileOwnedSystemDNDAtLaunch`.
+    static let ownedSystemDNDDefaultsKey = "FocallyOwnedSystemDND"
+
     private(set) var systemDNDOwnership: SystemDNDOwnership = .none
     /// 4.3: injectable blocking sleep for the terminate-path cleanup.
     private let cleanupPollSleep: (TimeInterval) -> Void
     /// 4.1: injectable backoff sleep between release retries.
     private let retryDelay: (TimeInterval) async -> Void
+    /// 6.4: injected persistence for the ownership marker (tests use a suite).
+    private let ownershipDefaults: UserDefaults
 
     init(
         core: DNDCoreWriting,
@@ -113,7 +125,8 @@ final class DNDReliabilityService {
         retryDelay: @escaping (TimeInterval) async -> Void = { seconds in
             try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
         },
-        cleanupPollSleep: @escaping (TimeInterval) -> Void = { Thread.sleep(forTimeInterval: $0) }
+        cleanupPollSleep: @escaping (TimeInterval) -> Void = { Thread.sleep(forTimeInterval: $0) },
+        ownershipDefaults: UserDefaults = .standard
     ) {
         self.core = core
         self.verifier = verifier
@@ -123,6 +136,7 @@ final class DNDReliabilityService {
         self.isShortcutsFirstOS = isShortcutsFirstOS
         self.retryDelay = retryDelay
         self.cleanupPollSleep = cleanupPollSleep
+        self.ownershipDefaults = ownershipDefaults
     }
 
     /// Called to request an activation. TASK-060: on macOS 14+ the signed
@@ -202,6 +216,7 @@ final class DNDReliabilityService {
         isRetryingDeactivation = false
         if systemDNDOwnership == .ownedByFocally {
             systemDNDOwnership = .none
+            ownershipDefaults.set(false, forKey: Self.ownedSystemDNDDefaultsKey)
         }
     }
 
@@ -212,6 +227,7 @@ final class DNDReliabilityService {
     func registerOwnedSystemDND() {
         guard systemDNDOwnership == .none else { return }
         systemDNDOwnership = .ownedByFocally
+        ownershipDefaults.set(true, forKey: Self.ownedSystemDNDDefaultsKey)
     }
 
     /// Registers DND found active at call start that Focally did NOT activate.
@@ -226,6 +242,27 @@ final class DNDReliabilityService {
     func releaseOwnedSystemDNDAfterVerifiedDeactivation() {
         guard systemDNDOwnership == .ownedByFocally, !hasPendingDeactivationRelease else { return }
         systemDNDOwnership = .none
+        ownershipDefaults.set(false, forKey: Self.ownedSystemDNDDefaultsKey)
+    }
+
+    // MARK: slack-presence-sync 6.4 — launch-time orphan reconcile
+
+    /// Crash/kill during a call can leave Focally-owned system DND on with no
+    /// live process owning it. The persisted ownership marker (written by the
+    /// ledger above) distinguishes our residue from the user's manual Focus,
+    /// which never sets it. The marker is consumed exactly once per launch:
+    /// when it is set, a Focus is still active, and no focus session was
+    /// restored, the standard deactivation path (verification + 4.1 retries)
+    /// releases it. A restored focus session may legitimately own the DND, so
+    /// it is deliberately left alone.
+    @discardableResult
+    func reconcileOwnedSystemDNDAtLaunch(hasActiveRestoredSession: Bool) -> Bool {
+        let marker = ownershipDefaults.bool(forKey: Self.ownedSystemDNDDefaultsKey)
+        ownershipDefaults.set(false, forKey: Self.ownedSystemDNDDefaultsKey)
+        guard marker, !hasActiveRestoredSession, verifier.isAnyFocusActive() else { return false }
+        record(.launchOrphanReconciled)
+        deactivationRequested()
+        return true
     }
 
     // MARK: call-reliability 4.3 — synchronous cleanup on terminate
@@ -304,7 +341,16 @@ final class DNDReliabilityService {
             record(.verificationConfirmed(targetActive: targetActive))
             return
         }
-        guard !didEscalateCurrentTransition else { return }
+        guard !didEscalateCurrentTransition else {
+            // Shortcut-first tier: the shortcut returned success but the
+            // Focus is still active (silent no-effect release). That is a
+            // failed release in fact — schedule the 4.1 release retries so
+            // an owned DND is never orphaned by an exit-0 no-op shortcut.
+            if targetActive == false {
+                scheduleDeactivationReleaseRetries()
+            }
+            return
+        }
         didEscalateCurrentTransition = true
         record(.escalationInvoked(targetActive: targetActive))
         do {

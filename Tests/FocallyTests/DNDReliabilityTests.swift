@@ -517,4 +517,132 @@ final class DNDReliabilityTests {
         #expect(service.hasPendingDeactivationRelease) // ownership retained for reconciliation
         #expect(service.systemDNDOwnership == .ownedByFocally)
     }
+
+    // MARK: slack-presence-sync 6.4 — launch-time orphan reconcile
+
+    private func makeLaunchDefaults(markerSet: Bool) -> UserDefaults {
+        let suite = "DNDReliabilityLaunchTests-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defaults.set(markerSet, forKey: DNDReliabilityService.ownedSystemDNDDefaultsKey)
+        return defaults
+    }
+
+    @Test func launchReconcileClearsOwnedOrphanDND() async {
+        let verifier = FakeFocusVerifier()
+        verifier.isFocusActive = true // orphaned Focus still on
+        let defaults = makeLaunchDefaults(markerSet: true)
+        let escalator = FakeShortcutEscalator()
+        let service = DNDReliabilityService(
+            core: FakeDNDCore(),
+            verifier: verifier,
+            escalator: escalator,
+            verificationDelay: { await Task.yield() },
+            isShortcutsFirstOS: { true },
+            retryDelay: { _ in }, // zeroed: the retry loop is instant in tests
+            ownershipDefaults: defaults
+        )
+
+        let reconciled = service.reconcileOwnedSystemDNDAtLaunch(hasActiveRestoredSession: false)
+
+        #expect(reconciled)
+        #expect(service.eventHistory.contains(.launchOrphanReconciled))
+        #expect(!defaults.bool(forKey: DNDReliabilityService.ownedSystemDNDDefaultsKey)) // consumed
+        // The standard deactivation path ran (shortcut tier: one invocation).
+        let ran = await waitUntil { !escalator.invocations.isEmpty }
+        #expect(ran)
+    }
+
+    @Test func launchReconcileSkipsWhenAFocusSessionWasRestored() async {
+        let verifier = FakeFocusVerifier()
+        verifier.isFocusActive = true
+        let defaults = makeLaunchDefaults(markerSet: true)
+        let escalator = FakeShortcutEscalator()
+        let service = DNDReliabilityService(
+            core: FakeDNDCore(),
+            verifier: verifier,
+            escalator: escalator,
+            verificationDelay: { await Task.yield() },
+            isShortcutsFirstOS: { true },
+            ownershipDefaults: defaults
+        )
+
+        let reconciled = service.reconcileOwnedSystemDNDAtLaunch(hasActiveRestoredSession: true)
+
+        #expect(!reconciled) // a restored session may legitimately own the DND
+        #expect(!service.eventHistory.contains(.launchOrphanReconciled))
+        #expect(escalator.invocations.isEmpty)
+        #expect(!defaults.bool(forKey: DNDReliabilityService.ownedSystemDNDDefaultsKey)) // marker still consumed
+    }
+
+    @Test func launchReconcileNeverTouchesTheUsersManualFocus() async {
+        let verifier = FakeFocusVerifier()
+        verifier.isFocusActive = true // user's own Focus
+        let defaults = makeLaunchDefaults(markerSet: false) // Focally never owned it
+        let escalator = FakeShortcutEscalator()
+        let service = DNDReliabilityService(
+            core: FakeDNDCore(),
+            verifier: verifier,
+            escalator: escalator,
+            verificationDelay: { await Task.yield() },
+            isShortcutsFirstOS: { true },
+            ownershipDefaults: defaults
+        )
+
+        let reconciled = service.reconcileOwnedSystemDNDAtLaunch(hasActiveRestoredSession: false)
+
+        #expect(!reconciled)
+        #expect(escalator.invocations.isEmpty)
+        #expect(!service.eventHistory.contains(.launchOrphanReconciled))
+    }
+
+    @Test func launchReconcileConsumesStaleMarkerWhenFocusIsOff() async {
+        let verifier = FakeFocusVerifier()
+        verifier.isFocusActive = false // DND already off; marker is stale
+        let defaults = makeLaunchDefaults(markerSet: true)
+        let service = DNDReliabilityService(
+            core: FakeDNDCore(),
+            verifier: verifier,
+            escalator: FakeShortcutEscalator(),
+            verificationDelay: { await Task.yield() },
+            isShortcutsFirstOS: { true },
+            ownershipDefaults: defaults
+        )
+
+        let reconciled = service.reconcileOwnedSystemDNDAtLaunch(hasActiveRestoredSession: false)
+
+        #expect(!reconciled) // nothing to clear
+        #expect(!service.eventHistory.contains(.launchOrphanReconciled))
+        #expect(!defaults.bool(forKey: DNDReliabilityService.ownedSystemDNDDefaultsKey)) // not left dangling
+    }
+
+    // MARK: shortcut-first silent no-effect release (verify mismatch guard)
+
+    @Test func silentNoEffectShortcutReleaseSchedulesRetries() async {
+        let verifier = FakeFocusVerifier()
+        verifier.isFocusActive = true // shortcut "succeeds" but Focus never drops
+        let escalator = FakeShortcutEscalator() // never throws
+        let clock = DelayRecorder()
+        let service = DNDReliabilityService(
+            core: FakeDNDCore(),
+            verifier: verifier,
+            escalator: escalator,
+            verificationDelay: { await Task.yield() },
+            isShortcutsFirstOS: { true },
+            retryDelay: { seconds in clock.append(seconds) } // fake sleep ADVANCES the fake clock
+        )
+
+        service.deactivationRequested()
+
+        // The mismatch after a successful shortcut must schedule the 4.1
+        // release retries (full backoff schedule) instead of orphaning DND.
+        let exhausted = await waitUntil {
+            service.eventHistory.filter {
+                if case .deactivationRetryScheduled = $0 { return true }
+                return false
+            }.count == DNDReliabilityService.deactivationRetryDelaysSeconds.count
+        }
+        #expect(exhausted)
+        #expect(clock.delays == DNDReliabilityService.deactivationRetryDelaysSeconds)
+        #expect(service.hasPendingDeactivationRelease) // ownership retained, never orphaned
+    }
 }

@@ -85,3 +85,16 @@ El repositorio SHALL mantener un procedimiento o script reutilizable para ejecut
 #### Scenario: E2E de llamada de navegador
 - WHEN el operador pone `uncorroboratedBrowserCapture=call`, inicia una llamada de navegador, espera la transición y luego cuelga
 - THEN evidencia el status de Slack, DND y pausa durante la llamada; dentro de 10 segundos de colgar evidencia que los tres efectos se restauraron o una razón `failed` explícita
+
+---
+
+## Reconciliation — shipped v0.14.1/0.14.3/0.14.5–0.14.7 (2026-12-01)
+
+Códigos de evento REALES (`Observability/Logger.swift:10-28` — literales estáticos, jamás interpolados, legibles con `log stream --level info`): `call.started`, `call.ended`, `notice.started`, `notice.ended`, `skipped:notice_mode`, `slack.skipped:not_connected`, `slack.status:requested`, `dnd.activate:requested`, `session.pause:requested`, `session.resume:requested`, `sentinel.expired:quiet_window` (v0.14.6), `slack.clear:requested` / `slack.clear:failed` (v0.14.7).
+
+- **requestFailed del clear** = `slack.clear:requested` / `slack.clear:failed` (v0.14.7, c0651f0) — no existe un código genérico `requestFailed`.
+- **externallyOwned** NO es código de traza: lo registra el ledger de DND (`DNDReliabilityService.registerExternalSystemDND` — `DNDReliabilityService.swift:217-222`) y el release jamás lo toca (`PresenceCoordinator.applySystemDND` — `PresenceCoordinator.swift:578-587`).
+- **notConfigured** = guards con log de `clearStatus` — `SlackService.swift:297-304` — y el outcome `unavailable` de `SlackStatusRestoreOutcome`.
+- Efectos sin API de resultado síncrono se loguean como `requested`, nunca `applied` — convención documentada en `Logger.swift:9`.
+- Diagnóstico in-app: `CallPresenceDiagnostics` (v0.14.3) registra cada evento además de OSLog y del sink de pruebas — `PresenceCoordinator.swift:220-224`.
+- E2E reutilizable: `scripts/e2e-call-presence.md`; revisión adversarial del diff congelado v0.14.5–0.14.7: `review-v0.14.5-7.md` (este change).
