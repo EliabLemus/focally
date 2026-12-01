@@ -4,144 +4,107 @@
 
 # Focally
 
-**Focus sessions, managed.**
+### Your Mac knows when you're in the zone. Now your team does too.
 
-A minimal macOS menu bar app that handles Do Not Disturb, Slack status, and timer — so you can focus on what matters.
+One menu bar app that orchestrates **Do Not Disturb, Slack status, and call presence** — so focus is a state your whole workspace can see.
 
-[![Build](https://github.com/EliabLemus/focally/actions/workflows/release.yml/badge.svg)](https://github.com/EliabLemus/focally/actions)
+[![Build](https://github.com/EliabLemus/focally/actions/workflows/ci.yml/badge.svg)](https://github.com/EliabLemus/focally/actions)
+[![Release](https://img.shields.io/github/v/release/EliabLemus/focally)](https://github.com/EliabLemus/focally/releases/latest)
 [![macOS 14+](https://img.shields.io/badge/macOS-14%2B-blue)](https://github.com/EliabLemus/focally)
-[![Release](https://img.shields.io/badge/release-v0.10.0-green)](https://github.com/EliabLemus/focally/releases/latest)
+[![Swift](https://img.shields.io/badge/Swift-5.9-orange)](https://github.com/EliabLemus/focally)
 [![License](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+
+**Install:** `brew install --cask focally`
 
 </div>
 
-## Why Focally?
+---
 
-We looked at every focus app out there. None did what we needed:
+## The idea
 
-- **Timing apps** (Pomodone, Session) — no DND, no Slack sync
-- **Menu bar timers** (Thyme, Hour) — no status integration
-- **Productivity suites** (RescueTime, Forest) — heavy, expensive, opinionated
+Focus tools track *you*. Focally coordinates *everyone else*.
 
-Focally is one thing: **start a timer, get in the zone, let the app handle the rest.** No subscriptions, no bloat, no cloud dependency.
+| When you… | Your Mac… | Your team sees… |
+|---|---|---|
+| Start a focus timer | DND on, timer running | Your Slack status, per-mode emoji |
+| Join a call — **even mid-session** | Presence detected from audio activity | `:google-meet:` / your emoji, automatically |
+| Hang up | DND released, status cleared — **guaranteed** | Your normal status, back in seconds |
+| Enter a calendar meeting | Calendar detected, no OAuth | Meeting status + DND for video calls |
 
-## Features
+No subscriptions. No cloud. No account. Local-first, Keychain-sealed.
 
-### Three Focus Modes
+## Call Detection
+
+The feature nobody else gets right. Focally listens at the **CoreAudio process level**:
+
+- Detects calls from real input activity — Google Meet, Zoom, Teams, Discord, Slack huddles, any browser or app.
+- Per-app Slack emoji: map every client to its own status emoji, including an override for **unknown** apps.
+- Never pins: presence is keyed on actual voice activity, with a quiet-window guarantee that the call ends when your audio does.
+- **Private by design**: detection events are opaque codes, kept in memory only, never persisted — no bundle IDs, titles, URLs, or text leaves your Mac.
+
+## Focus Modes
 
 | Mode | What it does |
 |------|-------------|
 | 🎯 **Focus Time** | Classic timer (25/45/60/custom min) with DND + Pomodoro + Slack sync |
 | 📋 **Meeting** | Fixed-duration session, keeps DND active, syncs Slack |
 | 📥 **Inbox** | Quick triage session with separate sound settings |
-| ➕ **Custom** | Create unlimited custom modes with any emoji, status, duration, and optional Pomodoro |
+| ➕ **Custom** | Unlimited modes: any emoji, status, duration, optional Pomodoro |
 
-### Integrations
+## Integrations
 
 | Feature | Description |
 |---------|-------------|
-| Direct System DND | Toggles macOS Do Not Disturb via CFPreferences — no setup needed |
-| Signed Apple Shortcuts | Pre-signed `.shortcut` files for DND backup — one-button install |
+| Direct System DND | Toggles macOS Do Not Disturb via CFPreferences — zero setup |
+| Signed Apple Shortcuts | Pre-signed `.shortcut` backup — one-button install |
 | App Intents | Pause / Resume / End Focus via Shortcuts, Spotlight & Siri |
-| Slack Status Sync | Updates status + emoji per focus mode |
-| macOS Calendar | Detects meetings through EventKit with no OAuth setup |
-| Calendar → Slack + DND | Updates Slack status during meetings and enables DND for video calls |
+| Slack Status Sync | Status + emoji per focus mode and per call app |
+| macOS Calendar | Meeting detection via EventKit, no OAuth |
+| Calendar → Slack + DND | Meeting status; DND on for video calls |
 
-### App Features
+## App Features
 
 | Feature | Description |
 |---------|-------------|
 | Sound system | Per-mode sounds (work, break, completion) with live preview |
 | Custom Slack emoji | Workspace emoji rendering with persistent disk cache |
-| Session history | Full log of past focus sessions with analytics |
-| Schedule management | Set recurring focus blocks |
+| Session history | Full log of past sessions with analytics |
+| Schedule management | Recurring focus blocks |
 | Onboarding wizard | Guided first-launch setup |
-| Keychain secrets | All tokens stored securely in macOS Keychain |
+| Keychain secrets | All tokens sealed in macOS Keychain |
 
 ## Installation
 
-### Homebrew (Recommended)
+### Homebrew (recommended)
 
 ```bash
-# Add tap
 brew tap EliabLemus/focally
-
-# Install
 brew install --cask focally
 ```
 
-### Direct Download
+### Direct download
 
-Download the latest DMG from [GitHub Releases](https://github.com/EliabLemus/focally/releases/latest).
+Grab the DMG from [Releases](https://github.com/EliabLemus/focally/releases/latest), drag **Focally.app** to **Applications**, launch, and grant **Accessibility** when prompted (System Settings → Privacy & Security → Accessibility).
 
-1. Open the DMG
-2. Drag **Focally.app** to **Applications**
-3. Launch from Applications folder (or Spotlight search)
-4. Grant Accessibility permission when prompted (System Settings → Privacy & Security → Accessibility → Add Focally)
-
-## Updates
-
-### Homebrew
+### Updates
 
 ```bash
-# Update homebrew and upgrade Focally
 brew update && brew upgrade --cask focally
 ```
 
-**Note**: If Homebrew refuses to upgrade, use:
-```bash
-brew reinstall --cask focally
-```
-
-### Direct Download
-
-1. Download latest DMG from [GitHub Releases](https://github.com/EliabLemus/focally/releases/latest)
-2. Open the DMG
-3. Drag **Focally.app** to **Applications** (replace when prompted)
-4. Relaunch Focally
-
-**Update Checker**: Focally automatically checks for updates every 4 hours. If a new version is available, you'll see an "Update available" indicator in **Settings → About**. Click it to open the download page.
-
----
+Focally also self-checks every 4 hours — a badge appears in **Settings → About** when a new version ships.
 
 ## How it works
 
-| Step | What happens |
-|------|-------------|
-| **Start** | Pick a mode + activity + duration → timer begins |
-| **Focus** | Direct DND activates, signed shortcuts fire as backup, Slack status updates |
-| **Pause/Resume** | DND and Slack status follow your session state |
-| **Finish** | Bell rings, notification fires, DND deactivates, Slack clears |
+**Left-click** the ⏳ icon → focus panel (start, countdown, extend, end).
+**Right-click** → settings, quit.
 
-### Controls
+Focus protection is layered: direct CFPreferences first, signed Shortcuts as verified fallback, App Intents for system-wide control.
 
-- **Left-click** ⏳ → focus panel (start, countdown, extend, end)
-- **Right-click** ⏳ → context menu (settings, quit)
-
-## Permissions
-
-| Permission | Why | How |
+| Permission | Why | Grant at |
 |---|---|---|
-| Accessibility | Toggle Do Not Disturb | System Settings → Privacy → Accessibility → Add Focally |
-| Notifications | Session alerts | System Settings → Notifications → Focally → Allow |
-
-## Focus Integration
-
-Focally uses a layered approach to focus integration:
-
-**1. Direct System DND (Primary)**
-- Most reliable — no setup required
-- Controls macOS Do Not Disturb via CFPreferences directly
-
-**2. Signed Apple Shortcuts (Backup)**
-- Pre-signed `.shortcut` files bundled with the app
-- One-button install from Settings → Integrations
-- Runs only as a fallback when the direct DND transition cannot be verified
-
-**3. App Intents (System-wide)**
-- Exposes Pause, Resume, and End Focus actions
-- Available in Shortcuts app, Spotlight, and Siri
-- Assign keyboard shortcuts via System Settings → Keyboard Shortcuts → App Shortcuts
+| Accessibility | Toggle Do Not Disturb | Privacy & Security → Accessibility |
+| Notifications | Session alerts | Notifications → Focally |
 
 ## Build from source
 
@@ -154,23 +117,18 @@ xcodegen generate
 xcodebuild build -scheme Focally -destination 'platform=macOS'
 ```
 
-## Tech
-
-SwiftUI · Observation · AppKit · App Intents · NSStatusBar · CFPreferences · macOS 14+ · XcodeGen · GitHub Actions · Homebrew tap
+**Tech**: Swift 5.9 · SwiftUI · Observation · AppKit · App Intents · NSStatusBar · CoreAudio · CFPreferences · XcodeGen · GitHub Actions
 
 ## Contributing
 
-Fork → branch → PR. Keep it minimal. ✨
-
-### Making Releases
-
-For detailed release procedures and troubleshooting, see [docs/RELEASE_GUIDE.md](docs/RELEASE_GUIDE.md).
+Fork → branch → PR. Keep it minimal. Release procedure lives in [docs/RELEASE_GUIDE.md](docs/RELEASE_GUIDE.md).
 
 ## License
 
 [MIT](LICENSE)
 
 ---
+
 <div align="center">
 Made with ⏳ by <a href="https://github.com/EliabLemus">EliabLemus</a>
 </div>
@@ -179,137 +137,67 @@ Made with ⏳ by <a href="https://github.com/EliabLemus">EliabLemus</a>
 
 # 🇪🇸 Español
 
-**Sesiones de enfoque, gestionadas.**
+### Tu Mac sabe cuándo estás en la zona. Ahora tu equipo también.
 
-Una aplicación mínima para la barra de menú de macOS que maneja No Molestar, estado de Slack y temporizador — para que puedas concentrarte en lo importante.
+Una sola app en la barra de menú que orquesta **No Molestar, estado de Slack y presencia en llamadas** — para que el enfoque sea un estado que todo tu workspace puede ver.
 
-## ¿Por qué Focally?
+[![Build](https://github.com/EliabLemus/focally/actions/workflows/ci.yml/badge.svg)](https://github.com/EliabLemus/focally/actions)
+[![Release](https://img.shields.io/github/v/release/EliabLemus/focally)](https://github.com/EliabLemus/focally/releases/latest)
 
-Revisamos todas las aplicaciones de enfoque existentes. Ninguna hacía lo que necesitábamos:
+**Instalar:** `brew install --cask focally`
 
-- **Apps de temporización** (Pomodone, Session) — sin DND, sin sincronización con Slack
-- **Temporizadores en la barra de menú** (Thyme, Hour) — sin integración de estado
-- **Suites de productividad** (RescueTime, Forest) — pesadas, costosas, con opiniones predefinidas
+## La idea
 
-Focally es una sola cosa: **inicia un temporizador, entra en la zona, deja que la app maneje el resto.** Sin suscripciones, sin bloat, sin dependencia en la nube.
+Las apps de enfoque te rastrean *a ti*. Focally coordina *a los demás*.
 
-## Características
+| Cuando tú… | Tu Mac… | Tu equipo ve… |
+|---|---|---|
+| Inicias un temporizador | DND activo, timer corriendo | Tu estado de Slack con emoji por modo |
+| Entrás a una llamada — **aun en sesión** | Presencia detectada por actividad de audio | `:google-meet:` / tu emoji, automático |
+| Cuelgas | DND liberado, estado limpiado — **garantizado** | Tu estado normal, en segundos |
+| Entrás a una reunión de calendario | Detectada, sin OAuth | Estado de reunión + DND en videollamadas |
 
-### Tres Modos de Enfoque
+Sin suscripciones. Sin nube. Sin cuenta. Local primero, sellado con Keychain.
+
+## Detección de llamadas
+
+La característica que nadie hace bien. Focally escucha a **nivel de proceso en CoreAudio**:
+
+- Detecta llamadas por actividad real de entrada — Meet, Zoom, Teams, Discord, huddles de Slack, cualquier navegador o app.
+- Emoji de Slack por app: cada cliente con su propio emoji, incluyendo override para apps **desconocidas**.
+- Nunca se queda pegado: la presencia se apoya en actividad real de voz, con ventana de silencio que garantiza el fin de la llamada cuando tu audio termina.
+- **Privado por diseño**: los eventos son códigos opacos, solo en memoria, nunca persistidos — sin bundle IDs, títulos, URLs ni texto.
+
+## Modos de enfoque
 
 | Modo | Qué hace |
 |------|----------|
-| 🎯 **Tiempo de Enfoque** | Temporizador clásico (25/45/60/personalizado min) con DND + Pomodoro + sincronización con Slack |
-| 📋 **Reunión** | Sesión de duración fija, mantiene DND activo, sincroniza con Slack |
-| 📥 **Bandeja** | Sesión rápida de triage con configuración de sonido separada |
-| ➕ **Personalizado** | Crea modos personalizados ilimitados con cualquier emoji, estado, duración y Pomodoro opcional |
-
-### Integraciones
-
-| Característica | Descripción |
-|----------------|-------------|
-| DND Directo del Sistema | Activa No Molestar de macOS vía CFPreferences — sin configuración necesaria |
-| Shortcuts de Apple Firmados | Archivos `.shortcut` pre-firmados para respaldo de DND — instalación con un clic |
-| App Intents | Pausar / Reanudar / Terminar Enfoque vía Shortcuts, Spotlight y Siri |
-| Sincronización de Estado en Slack | Actualiza estado + emoji por modo de enfoque |
-| Calendario de macOS | Detecta reuniones a través de EventKit sin configuración OAuth |
-| Calendario → Slack + DND | Actualiza estado de Slack durante reuniones y activa DND para videollamadas |
-
-### Características de la App
-
-| Característica | Descripción |
-|----------------|-------------|
-| Sistema de sonido | Sonidos por modo (trabajo, descanso, finalización) con vista previa en vivo |
-| Emoji personalizado de Slack | Renderizado de emoji del workspace con caché en disco persistente |
-| Historial de sesiones | Registro completo de sesiones de enfoque pasadas con analíticas |
-| Gestión de horarios | Establece bloques de enfoque recurrentes |
-| Asistente de incorporación | Configuración guiada en el primer lanzamiento |
-| Secretos en Keychain | Todos los tokens almacenados de forma segura en macOS Keychain |
+| 🎯 **Tiempo de Enfoque** | Temporizador clásico (25/45/60/personalizado min) con DND + Pomodoro + Slack |
+| 📋 **Reunión** | Sesión de duración fija, mantiene DND activo, sincroniza Slack |
+| 📥 **Bandeja** | Sesión rápida de triage con sonidos separados |
+| ➕ **Personalizado** | Modos ilimitados: cualquier emoji, estado, duración, Pomodoro opcional |
 
 ## Instalación
 
-### Homebrew (Recomendado)
-
 ```bash
-# Agregar tap
 brew tap EliabLemus/focally
-
-# Instalar
 brew install --cask focally
 ```
 
-### Descarga Directa
+O descarga el DMG desde [Releases](https://github.com/EliabLemus/focally/releases/latest), arrastra a **Aplicaciones** y otorga **Accesibilidad** cuando se solicite.
 
-Descarga el DMG más reciente desde [GitHub Releases](https://github.com/EliabLemus/focally/releases/latest).
-
-1. Abre el DMG
-2. Arrastra **Focally.app** a **Aplicaciones**
-3. Lanza desde la carpeta Aplicaciones (o búsqueda Spotlight)
-4. Otorga permiso de Accesibilidad cuando se solicite (Configuración del Sistema → Privacidad y Seguridad → Accesibilidad → Agregar Focally)
-
-## Actualizaciones
-
-### Homebrew
-
-```bash
-# Actualizar homebrew y Focally
-brew update && brew upgrade --cask focally
-```
-
-**Nota**: Si Homebrew se niega a actualizar, usa:
-```bash
-brew reinstall --cask focally
-```
-
-### Descarga Directa
-
-1. Descarga el DMG más reciente desde [GitHub Releases](https://github.com/EliabLemus/focally/releases/latest)
-2. Abre el DMG
-3. Arrastra **Focally.app** a **Aplicaciones** (reemplaza cuando se solicite)
-4. Relanza Focally
-
-**Verificador de actualizaciones**: Focally verifica automáticamente actualizaciones cada 4 horas. Si hay una nueva versión disponible, verás un indicador de "Actualización disponible" en **Configuración → Acerca de**. Haz clic para abrir la página de descarga.
-
----
+**Actualizar:** `brew update && brew upgrade --cask focally` — además Focally se autoverifica cada 4 horas (badge en **Configuración → Acerca de**).
 
 ## Cómo funciona
 
-| Paso | Qué sucede |
-|------|------------|
-| **Iniciar** | Elige un modo + actividad + duración → comienza el temporizador |
-| **Enfoque** | El DND directo se activa, los shortcuts firmados se disparan como respaldo, el estado de Slack se actualiza |
-| **Pausar/Reanudar** | El DND y el estado de Slack siguen el estado de tu sesión |
-| **Terminar** | Suena la campana, se dispara la notificación, el DND se desactiva, Slack se limpia |
+**Clic izquierdo** en ⏳ → panel de enfoque. **Clic derecho** → configuración y salir.
 
-### Controles
+La protección de enfoque es por capas: CFPreferences directo primero, Shortcuts firmados como respaldo verificado, App Intents para control de todo el sistema.
 
-- **Clic izquierdo** ⏳ → panel de enfoque (iniciar, cuenta regresiva, extender, terminar)
-- **Clic derecho** ⏳ → menú contextual (configuración, salir)
-
-## Permisos
-
-| Permiso | Por qué | Cómo |
-|---------|---------|-----|
-| Accesibilidad | Activar No Molestar | Configuración del Sistema → Privacidad → Accesibilidad → Agregar Focally |
-| Notificaciones | Alertas de sesión | Configuración del Sistema → Notificaciones → Focally → Permitir |
-
-## Integración de Enfoque
-
-Focally usa un enfoque por capas para la integración de enfoque:
-
-**1. DND Directo del Sistema (Primario)**
-- Más confiable — sin configuración necesaria
-- Controla No Molestar de macOS vía CFPreferences directamente
-
-**2. Shortcuts de Apple Firmados (Respaldo)**
-- Archivos `.shortcut` pre-firmados incluidos con la app
-- Instalación con un clic desde Configuración → Integraciones
-- Se ejecuta solo como respaldo cuando la transición directa de DND no puede verificarse
-
-**3. App Intents (En todo el sistema)**
-- Expone acciones de Pausar, Reanudar y Terminar Enfoque
-- Disponible en la app de Shortcuts, Spotlight y Siri
-- Asigna atajos de teclado vía Configuración del Sistema → Atajos de Teclado → Atajos de App
+| Permiso | Por qué | Otorgar en |
+|---|---|---|
+| Accesibilidad | Activar No Molestar | Privacidad y Seguridad → Accesibilidad |
+| Notificaciones | Alertas de sesión | Notificaciones → Focally |
 
 ## Compilar desde el código fuente
 
@@ -322,23 +210,16 @@ xcodegen generate
 xcodebuild build -scheme Focally -destination 'platform=macOS'
 ```
 
-## Tecnología
-
-SwiftUI · Observation · AppKit · App Intents · NSStatusBar · CFPreferences · macOS 14+ · XcodeGen · GitHub Actions · Homebrew tap
-
 ## Contribuir
 
-Fork → branch → PR. Manténlo minimalista. ✨
-
-### Haciendo Releases
-
-Para procedimientos detallados de release y solución de problemas, consulta [docs/RELEASE_GUIDE.md](docs/RELEASE_GUIDE.md).
+Fork → branch → PR. Mantenlo minimalista. Procedimiento de release en [docs/RELEASE_GUIDE.md](docs/RELEASE_GUIDE.md).
 
 ## Licencia
 
 [MIT](LICENSE)
 
 ---
+
 <div align="center">
 Hecho con ⏳ por <a href="https://github.com/EliabLemus">EliabLemus</a>
 </div>
@@ -347,139 +228,69 @@ Hecho con ⏳ por <a href="https://github.com/EliabLemus">EliabLemus</a>
 
 # 🇧🇷 Português
 
-**Sessões de foco, gerenciadas.**
+### Seu Mac sabe quando você está no foco. Agora sua equipe também.
 
-Um aplicativo mínimo para a barra de menu do macOS que gerencia Não Perturbe, status do Slack e temporizador — para que você possa se concentrar no que importa.
+Um único app na barra de menu que orquestra **Não Perturbe, status do Slack e presença em chamadas** — para que o foco seja um estado que todo o seu workspace pode ver.
 
-## Por que Focally?
+[![Build](https://github.com/EliabLemus/focally/actions/workflows/ci.yml/badge.svg)](https://github.com/EliabLemus/focally/actions)
+[![Release](https://img.shields.io/github/v/release/EliabLemus/focally)](https://github.com/EliabLemus/focally/releases/latest)
 
-Analisamos todos os aplicativos de foco existentes. Nenhum fazia o que precisávamos:
+**Instalar:** `brew install --cask focally`
 
-- **Apps de temporização** (Pomodone, Session) — sem DND, sem sincronização com Slack
-- **Temporizadores na barra de menu** (Thyme, Hour) — sem integração de status
-- **Suites de produtividade** (RescueTime, Forest) — pesadas, caras, com opiniões predefinidas
+## A ideia
 
-Focally é uma coisa só: **inicie um temporizador, entre na zona, deixe o app cuidar do resto.** Sem assinaturas, sem inchaço, sem dependência na nuvem.
+Apps de foco rastreiam *você*. O Focally coordina *os outros*.
 
-## Recursos
+| Quando você… | Seu Mac… | Sua equipe vê… |
+|---|---|---|
+| Inicia um temporizador | DND ativo, timer rodando | Seu status do Slack com emoji por modo |
+| Entra numa chamada — **mesmo em sessão** | Presença detectada por atividade de áudio | `:google-meet:` / seu emoji, automático |
+| Desliga | DND liberado, status limpo — **garantido** | Seu status normal, em segundos |
+| Entra numa reunião do calendário | Detectada, sem OAuth | Status de reunião + DND em videochamadas |
 
-### Três Modos de Foco
+Sem assinaturas. Sem nuvem. Sem conta. Local primeiro, selado com Keychain.
+
+## Detecção de chamadas
+
+O recurso que ninguém acerta. O Focally escuta a **nível de processo no CoreAudio**:
+
+- Detecta chamadas por atividade real de entrada — Meet, Zoom, Teams, Discord, huddles do Slack, qualquer navegador ou app.
+- Emoji do Slack por app: cada cliente com seu próprio emoji, incluindo override para apps **desconhecidas**.
+- Nunca fica preso: a presença se apoia em atividade real de voz, com janela de silêncio que garante o fim da chamada quando seu áudio termina.
+- **Privado por design**: eventos são códigos opacos, apenas em memória, nunca persistidos — sem bundle IDs, títulos, URLs ou texto.
+
+## Modos de foco
 
 | Modo | O que faz |
 |------|-----------|
-| 🎯 **Tempo de Foco** | Temporizador clássico (25/45/60/personalizado min) com DND + Pomodoro + sincronização com Slack |
-| 📋 **Reunião** | Sessão de duração fixa, mantém DND ativo, sincroniza com Slack |
-| 📥 **Caixa de Entrada** | Sessão rápida de triagem com configuração de som separada |
-| ➕ **Personalizado** | Crie modos personalizados ilimitados com qualquer emoji, status, duração e Pomodoro opcional |
-
-### Integrações
-
-| Recurso | Descrição |
-|---------|-----------|
-| DND Direto do Sistema | Ativa Não Perturbe do macOS via CFPreferences — sem configuração necessária |
-| Shortcuts da Apple Assinados | Arquivos `.shortcut` pré-assinados para backup de DND — instalação com um clique |
-| App Intents | Pausar / Retomar / Encerrar Foco via Shortcuts, Spotlight e Siri |
-| Sincronização de Status no Slack | Atualiza status + emoji por modo de foco |
-| Calendário do macOS | Detecta reuniões através do EventKit sem configuração OAuth |
-| Calendário → Slack + DND | Atualiza status do Slack durante reuniões e ativa DND para videochamadas |
-
-### Recursos do App
-
-| Recurso | Descrição |
-|---------|-----------|
-| Sistema de som | Sons por modo (trabalho, pausa, conclusão) com visualização ao vivo |
-| Emoji personalizado do Slack | Renderização de emoji do workspace com cache em disco persistente |
-| Histórico de sessões | Registro completo de sessões de foco passadas com análises |
-| Gerenciamento de horários | Define blocos de foco recorrentes |
-| Assistente de integração | Configuração guiada no primeiro lançamento |
-| Segredos no Keychain | Todos os tokens armazenados de forma segura no macOS Keychain |
+| 🎯 **Tempo de Foco** | Temporizador clássico (25/45/60/personalizado min) com DND + Pomodoro + Slack |
+| 📋 **Reunião** | Sessão de duração fixa, mantém DND ativo, sincroniza Slack |
+| 📥 **Caixa de Entrada** | Sessão rápida de triagem com sons separados |
+| ➕ **Personalizado** | Modos ilimitados: qualquer emoji, status, duração, Pomodoro opcional |
 
 ## Instalação
 
-### Homebrew (Recomendado)
-
 ```bash
-# Adicionar tap
 brew tap EliabLemus/focally
-
-# Instalar
 brew install --cask focally
 ```
 
-### Download Direto
+Ou baixe o DMG de [Releases](https://github.com/EliabLemus/focally/releases/latest), arraste para **Aplicativos** e conceda **Acessibilidade** quando solicitado.
 
-Baixe o DMG mais recente de [GitHub Releases](https://github.com/EliabLemus/focally/releases/latest).
-
-1. Abra o DMG
-2. Arraste **Focally.app** para **Aplicativos**
-3. Inicie a partir da pasta Aplicativos (ou busca Spotlight)
-4. Conceda permissão de Acessibilidade quando solicitado (Configurações do Sistema → Privacidade e Segurança → Acessibilidade → Adicionar Focally)
-
-## Atualizações
-
-### Homebrew
-
-```bash
-# Atualizar homebrew e Focally
-brew update && brew upgrade --cask focally
-```
-
-**Nota**: Se o Homebrew recusar-se a atualizar, use:
-```bash
-brew reinstall --cask focally
-```
-
-### Download Direto
-
-1. Baixe o DMG mais recente de [GitHub Releases](https://github.com/EliabLemus/focally/releases/latest)
-2. Abra o DMG
-3. Arraste **Focally.app** para **Aplicativos** (substitua quando solicitado)
-4. Reinicie o Focally
-
-**Verificador de atualizações**: O Focally verifica automaticamente atualizações a cada 4 horas. Se uma nova versão estiver disponível, você verá um indicador de "Atualização disponível" em **Configurações → Sobre**. Clique para abrir a página de download.
-
----
+**Atualizar:** `brew update && brew upgrade --cask focally` — o Focally também se autoverifica a cada 4 horas (badge em **Configurações → Sobre**).
 
 ## Como funciona
 
-| Passo | O que acontece |
-|-------|----------------|
-| **Iniciar** | Escolha um modo + atividade + duração → o temporizador começa |
-| **Foco** | O DND direto é ativado, os shortcuts assinados são disparados como backup, o status do Slack é atualizado |
-| **Pausar/Retomar** | O DND e o status do Slack seguem o estado da sua sessão |
-| **Concluir** | O sino toca, a notificação é disparada, o DND é desativado, o Slack é limpo |
+**Clique esquerdo** no ⏳ → painel de foco. **Clique direito** → configurações e sair.
 
-### Controles
+A proteção de foco é em camadas: CFPreferences direto primeiro, Shortcuts assinados como fallback verificado, App Intents para controle de todo o sistema.
 
-- **Clique esquerdo** ⏳ → painel de foco (iniciar, contagem regressiva, estender, encerrar)
-- **Clique direito** ⏳ → menu contextual (configurações, sair)
+| Permissão | Por quê | Conceder em |
+|---|---|---|
+| Acessibilidade | Ativar Não Perturbe | Privacidade e Segurança → Acessibilidade |
+| Notificações | Alertas de sessão | Notificações → Focally |
 
-## Permissões
-
-| Permissão | Por que | Como |
-|-----------|---------|-----|
-| Acessibilidade | Ativar Não Perturbe | Configurações do Sistema → Privacidade → Acessibilidade → Adicionar Focally |
-| Notificações | Alertas de sessão | Configurações do Sistema → Notificações → Focally → Permitir |
-
-## Integração de Foco
-
-O Focally usa uma abordagem em camadas para a integração de foco:
-
-**1. DND Direto do Sistema (Primário)**
-- Mais confiável — sem configuração necessária
-- Controla Não Perturbe do macOS via CFPreferences diretamente
-
-**2. Shortcuts da Apple Assinados (Backup)**
-- Arquivos `.shortcut` pré-assinados incluídos com o app
-- Instalação com um clique a partir de Configurações → Integrações
-- É executado apenas como fallback quando a transição direta de DND não pode ser verificada
-
-**3. App Intents (Em todo o sistema)**
-- Expõe ações de Pausar, Retomar e Encerrar Foco
-- Disponível no app de Shortcuts, Spotlight e Siri
-- Atribua atalhos de teclado via Configurações do Sistema → Atalhos de Teclado → Atalhos de App
-
-## Compilar a partir do código-fonte
+## Compilar do código-fonte
 
 Requer Xcode 16+ e macOS 14+.
 
@@ -490,23 +301,16 @@ xcodegen generate
 xcodebuild build -scheme Focally -destination 'platform=macOS'
 ```
 
-## Tecnologia
-
-SwiftUI · Observation · AppKit · App Intents · NSStatusBar · CFPreferences · macOS 14+ · XcodeGen · GitHub Actions · Homebrew tap
-
 ## Contribuir
 
-Fork → branch → PR. Mantenha minimalista. ✨
-
-### Fazendo Releases
-
-Para procedimentos detalhados de release e solução de problemas, consulte [docs/RELEASE_GUIDE.md](docs/RELEASE_GUIDE.md).
+Fork → branch → PR. Mantenha minimalista. Procedimento de release em [docs/RELEASE_GUIDE.md](docs/RELEASE_GUIDE.md).
 
 ## Licença
 
 [MIT](LICENSE)
 
 ---
+
 <div align="center">
 Feito com ⏳ por <a href="https://github.com/EliabLemus">EliabLemus</a>
 </div>
