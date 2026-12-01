@@ -133,7 +133,15 @@ xcodebuild build -scheme Focally -destination 'platform=macOS'
 
 ## Contributing
 
-Fork → branch → PR. Keep it minimal. Release procedure lives in [docs/RELEASE_GUIDE.md](docs/RELEASE_GUIDE.md).
+Fork → branch → PR. Keep it minimal — see [CONTRIBUTING.md](CONTRIBUTING.md). By participating you agree to the [Code of Conduct](CODE_OF_CONDUCT.md). Release procedure lives in [docs/RELEASE_GUIDE.md](docs/RELEASE_GUIDE.md).
+
+## Roadmap
+
+Shipped and next live in [CHANGELOG.md](CHANGELOG.md). Current bets:
+
+- [x] Call detection keyed on real voice activity (v0.14.6–0.14.7)
+- [ ] Calendar-first call detection (see `openspec/changes/`)
+- [ ] Multi-workspace Slack support
 
 ## License
 
