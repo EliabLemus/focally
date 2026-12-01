@@ -272,9 +272,28 @@ class SlackService {
     /// 4.4: injectable backoff sleep between clearStatus retries (tests zero it).
     private let clearStatusRetryDelay: (TimeInterval) async -> Void
 
+    /// slack-clear-fallback observability: mirror of every emitted
+    /// call-presence event code without OSLog (test seam — same shape as the
+    /// coordinator's sink). nil in production.
+    var callPresenceEventSink: ((CallPresenceEvent) -> Void)?
+
+    /// slack-clear-fallback: emits a diagnostic code into the CallDetection
+    /// os_log stream (unredacted static literals) + the test sink. os_log is
+    /// thread-safe; the sink hops to main so test assertions are deterministic.
+    private func emitCallPresenceEvent(_ event: CallPresenceEvent) {
+        Logger.callDetection.callPresenceEvent(event)
+        let sink = callPresenceEventSink
+        DispatchQueue.main.async { sink?(event) }
+    }
+
     private func clearStatus(attempt: Int) {
         let maskedToken = maskedToken(token)
         logger.info("clearStatus called. isEnabled=\(self.isEnabled), token=\(maskedToken), attempt=\(attempt)")
+        // slack-clear-fallback: a clear was requested — visible even when the
+        // guards below skip it, so end-of-call never logs zero Slack lines.
+        if attempt == 1 {
+            emitCallPresenceEvent(.slackClearRequested)
+        }
         guard isEnabled else {
             logger.info("Skipping clearStatus because Slack integration is disabled")
             return
@@ -300,6 +319,10 @@ class SlackService {
                             await self?.clearStatusRetryDelay(Self.clearStatusRetryDelaySeconds)
                             self?.clearStatus(attempt: attempt + 1)
                         }
+                    } else {
+                        // slack-clear-fallback: all attempts failed — the call
+                        // status may still be pinned on the profile.
+                        self.emitCallPresenceEvent(.slackClearFailed)
                     }
                 case .success:
                     self.lastStatusText = nil
@@ -351,47 +374,109 @@ class SlackService {
         fetchCurrentProfile { [weak self] snapshot in
             DispatchQueue.main.async {
                 self?.savedStatusSnapshot = snapshot
+                // slack-clear-fallback: a nil snapshot must never be silent
+                // again — restore at presence end would otherwise abort with
+                // nothing to restore to (this is the v0.14.6 root cause).
+                if snapshot == nil {
+                    self?.logger.error("Slack status save failed: no snapshot captured (fetch error, disabled, or no token) — restore at presence end will fall back to clearing")
+                }
                 completion?(snapshot)
             }
         }
     }
 
+    /// slack-clear-fallback: backoff before the single profile-fetch retry in
+    /// restoreSavedStatus (tests zero it via clearStatusRetryDelay).
+    static let restoreFetchRetryDelaySeconds: TimeInterval = 2
+
     /// 6.1: restore the saved status, but ONLY if the live profile is still the
     /// status Focally set (check before restore).
-    func restoreSavedStatus(completion: ((Bool) -> Void)? = nil) {
+    ///
+    /// slack-clear-fallback: every exit path is logged and every failure path
+    /// EXCEPT a genuine manual mismatch falls back to `clearStatus()` — a
+    /// pinned "In a call" status is the worse failure. `restored` and
+    /// `clearedAsFallback` both mean "Focally's status is no longer expected
+    /// on the profile".
+    func restoreSavedStatus(completion: ((SlackStatusRestoreOutcome) -> Void)? = nil) {
         guard let saved = savedStatusSnapshot else {
-            completion?(false)
+            // The user's own status was never captured (the save at presence
+            // start failed) — restoring is impossible; the live profile holds
+            // Focally's call status, so clearing it is the correct action.
+            logger.warning("Slack status restore: no saved snapshot (save at presence start failed); falling back to clearStatus")
+            clearStatus()
+            completion?(.clearedAsFallback)
             return
         }
         fetchCurrentProfile { [weak self] current in
             DispatchQueue.main.async {
-                guard let self else { completion?(false); return }
-                guard current == self.focallySetStatus else {
-                    self.logger.info("Slack status restore skipped: live status was changed after Focally set it")
-                    completion?(false)
-                    return
-                }
-                var profile = [
-                    "status_text": saved.statusText,
-                    "status_emoji": saved.statusEmoji
-                ]
-                if let expiration = saved.statusExpiration {
-                    profile["status_expiration"] = "\(expiration)"
-                }
-                guard let token = self.token else { completion?(false); return }
-                self.statusService.setProfile(profile: profile, token: token) { result in
+                guard let self else { completion?(.unavailable); return }
+                self.finishRestore(saved: saved, current: current, retriedFetch: false, completion: completion)
+            }
+        }
+    }
+
+    /// slack-clear-fallback: shared tail of restoreSavedStatus after the
+    /// (possibly retried) profile fetch. `current == nil` means the fetch
+    /// failed — it is NOT a manual mismatch (a mismatch needs a real value).
+    private func finishRestore(
+        saved: SlackStatusSnapshot,
+        current: SlackStatusSnapshot?,
+        retriedFetch: Bool,
+        completion: ((SlackStatusRestoreOutcome) -> Void)?
+    ) {
+        if current == nil, !retriedFetch {
+            logger.error("Slack status restore: current profile fetch failed; retrying once after \(Int(Self.restoreFetchRetryDelaySeconds))s")
+            Task { [weak self] in
+                await self?.clearStatusRetryDelay(Self.restoreFetchRetryDelaySeconds)
+                self?.fetchCurrentProfile { [weak self] current in
                     DispatchQueue.main.async {
-                        switch result {
-                        case .failure(let error):
-                            self.logger.error("Slack status restore failed. userMessage=\(error.displayMessage)")
-                            completion?(false)
-                        case .success:
-                            self.lastStatusText = saved.statusText.isEmpty ? nil : saved.statusText
-                            self.focallySetStatus = saved
-                            self.logger.info("Slack status restored: \(saved.statusEmoji) \(saved.statusText)")
-                            completion?(true)
-                        }
+                        guard let self else { completion?(.unavailable); return }
+                        self.finishRestore(saved: saved, current: current, retriedFetch: true, completion: completion)
                     }
+                }
+            }
+            return
+        }
+        if current == nil {
+            // Second fetch failure: the live status is almost certainly still
+            // Focally's call status — leaving it pinned is the worse failure.
+            logger.error("Slack status restore: profile fetch failed twice; falling back to clearStatus")
+            clearStatus()
+            completion?(.clearedAsFallback)
+            return
+        }
+        guard current == focallySetStatus else {
+            logger.info("Slack status restore skipped: live status was changed after Focally set it; keeping the user's status")
+            completion?(.keptManualStatus)
+            return
+        }
+        guard let token else {
+            logger.error("Slack status restore failed: no Slack token configured")
+            completion?(.unavailable)
+            return
+        }
+        var profile = [
+            "status_text": saved.statusText,
+            "status_emoji": saved.statusEmoji
+        ]
+        if let expiration = saved.statusExpiration {
+            profile["status_expiration"] = "\(expiration)"
+        }
+        statusService.setProfile(profile: profile, token: token) { result in
+            DispatchQueue.main.async {
+                switch result {
+                case .failure(let error):
+                    // The live profile was just verified to hold Focally's
+                    // call status; the restore write failed — clear rather
+                    // than leave "In a call" pinned (clearStatus retries).
+                    self.logger.error("Slack status restore failed. userMessage=\(error.displayMessage); falling back to clearStatus")
+                    self.clearStatus()
+                    completion?(.clearedAsFallback)
+                case .success:
+                    self.lastStatusText = saved.statusText.isEmpty ? nil : saved.statusText
+                    self.focallySetStatus = saved
+                    self.logger.info("Slack status restored: \(saved.statusEmoji) \(saved.statusText)")
+                    completion?(.restored)
                 }
             }
         }

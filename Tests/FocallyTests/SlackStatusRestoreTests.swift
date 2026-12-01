@@ -6,6 +6,8 @@ import Testing
 // + call-reliability 4.4: save/restore status with check-before-restore,
 // endSnooze prohibited as release, 100-char truncation, backup expiration,
 // xoxp token validation, clearStatus retry.
+// + slack-clear-fallback: restore failures fall back to clearStatus so a call
+// status can never stay pinned after call.ended (v0.14.6 bug).
 
 /// Request recorder + stub responder for `SlackService`'s test initializer.
 /// Thread-safe (the transport closure runs on whatever thread the API client uses).
@@ -19,6 +21,9 @@ private final class FakeSlackTransport {
     private var calls: [Call] = []
     /// Number of leading calls per path that fail (transport error / ok:false).
     var failuresRemainingByPath: [String: Int] = [:]
+    /// Number of leading users.profile.get calls that fail (ok:false) —
+    /// slack-clear-fallback tests make the fetch fail.
+    var profileGetFailuresRemaining = 0
     /// Fixed users.profile.get response (mutate mid-test for manual changes).
     var currentProfileJSON: [String: Any] = ["ok": true, "profile": ["status_text": "", "status_emoji": "", "status_expiration": 0]]
 
@@ -27,6 +32,10 @@ private final class FakeSlackTransport {
         defer { lock.unlock() }
         let path = request.url?.path ?? ""
         if path.contains("users.profile.get") {
+            if profileGetFailuresRemaining > 0 {
+                profileGetFailuresRemaining -= 1
+                return ["ok": false, "error": "fetch_error"]
+            }
             var json = currentProfileJSON
             json["ok"] = true
             return json
@@ -66,6 +75,12 @@ private final class FakeSlackTransport {
         lock.lock()
         defer { lock.unlock() }
         return calls.filter { $0.path.contains("users.profile.set") }
+    }
+
+    func profileGetCalls() -> [Call] {
+        lock.lock()
+        defer { lock.unlock() }
+        return calls.filter { $0.path.contains("users.profile.get") }
     }
 
     func allCalls() -> [Call] {
@@ -179,11 +194,13 @@ final class SlackStatusRestoreTests {
 
         // Call ends: live profile still holds Focally's status → restore.
         let restored = await restoreAndWait(service)
-        #expect(restored)
+        #expect(restored == .restored)
         let payload = transport.profilePayload(of: transport.profileSetCalls().last!)
         #expect(payload["status_text"] == "Lunch")
         #expect(payload["status_emoji"] == ":hamburger:")
         #expect(payload["status_expiration"] == "1700000000")
+        // Success path: clearStatus is never invoked (no empty-text write).
+        #expect(!transport.profileSetCalls().contains { transport.profilePayload(of: $0)["status_text"] == "" })
     }
 
     @Test func manualMidCallChangeIsNeverOverwritten() async {
@@ -201,14 +218,77 @@ final class SlackStatusRestoreTests {
         ]])
 
         let restored = await restoreAndWait(service)
-        #expect(!restored)
-        // No restore write happened after the manual change.
+        #expect(restored == .keptManualStatus)
+        // No restore write AND no fallback clear happened after the manual change.
         #expect(transport.allCalls().last?.path.contains("users.profile.set") == false)
+        #expect(!transport.profileSetCalls().contains { transport.profilePayload(of: $0)["status_text"] == "" })
     }
 
-    @Test func restoreWithoutSnapshotFails() async {
+    // MARK: slack-clear-fallback — restore failures must never pin the call status
+
+    @Test func restoreWithoutSnapshotFallsBackToClearStatusAndEmitsClearRequested() async {
         let service = makeService()
-        #expect(await restoreAndWait(service) == false)
+        var events: [CallPresenceEvent] = []
+        service.callPresenceEventSink = { events.append($0) }
+
+        // No saveCurrentStatus first — the snapshot is nil (v0.14.6 root cause:
+        // the save failed silently at call start, restore used to abort quietly).
+        let outcome = await restoreAndWait(service)
+
+        #expect(outcome == .clearedAsFallback)
+        #expect(await lastSetCallClearsStatus())
+        #expect(await waitUntil { !events.isEmpty })
+        #expect(events.contains(.slackClearRequested))
+    }
+
+    @Test func restoreWithFetchFailureTwiceRetriesThenFallsBackToClearStatus() async {
+        let service = makeService(clearStatusRetryDelay: { _ in }) // zero the fetch-retry backoff
+        var events: [CallPresenceEvent] = []
+        service.callPresenceEventSink = { events.append($0) }
+
+        // The user's status is saved before the failures begin.
+        transport.setCurrentProfile(["ok": true, "profile": [
+            "status_text": "Lunch", "status_emoji": ":hamburger:", "status_expiration": 0
+        ]])
+        _ = await saveAndWait(service)
+        await service.setStatusForTest(text: "In a call", expirationTimestamp: 2_000_000)
+        let getsBeforeRestore = transport.profileGetCalls().count
+
+        // Both profile fetches during restore fail (one retry allowed).
+        transport.profileGetFailuresRemaining = 2
+
+        let outcome = await restoreAndWait(service)
+
+        #expect(outcome == .clearedAsFallback)
+        // Exactly one retry: two extra users.profile.get calls.
+        #expect(transport.profileGetCalls().count == getsBeforeRestore + 2)
+        #expect(await lastSetCallClearsStatus())
+        #expect(await waitUntil { events.contains(.slackClearRequested) })
+    }
+
+    @Test func clearStatusEmitsRequestedAndFailedEventsWhenAllAttemptsFail() async {
+        let service = makeService(clearStatusRetryDelay: { _ in }) // no real backoff sleep in tests
+        var events: [CallPresenceEvent] = []
+        service.callPresenceEventSink = { events.append($0) }
+        transport.setFailuresRemaining(2, path: "/api/users.profile.set")
+
+        service.clearStatus()
+        _ = await waitUntil { transport.profileSetCalls().count == SlackService.clearStatusMaxAttempts }
+
+        #expect(await waitUntil { events.contains(.slackClearFailed) })
+        #expect(events.first == .slackClearRequested)
+    }
+
+    @Test func saveCurrentStatusFailureIsLoggedAsNilSnapshot() async {
+        let service = makeService()
+        transport.profileGetFailuresRemaining = 1
+
+        // The fetch fails → snapshot is nil (asserted by outcome); the log line
+        // is emitted in production (Slack category) — the nil snapshot is the
+        // observable contract here.
+        let saved = await saveAndWait(service)
+        #expect(saved == nil)
+        #expect(service.savedStatusSnapshot == nil)
     }
 
     // MARK: 6.3 — endSnooze prohibited as release
@@ -247,11 +327,20 @@ final class SlackStatusRestoreTests {
         }
     }
 
-    private func restoreAndWait(_ service: SlackService) async -> Bool {
+    private func restoreAndWait(_ service: SlackService) async -> SlackStatusRestoreOutcome {
         await withCheckedContinuation { continuation in
-            service.restoreSavedStatus { restored in
-                continuation.resume(returning: restored)
+            service.restoreSavedStatus { outcome in
+                continuation.resume(returning: outcome)
             }
+        }
+    }
+
+    /// slack-clear-fallback: true once the last users.profile.set write is a
+    /// clear (empty status text) — i.e. clearStatus actually ran.
+    private func lastSetCallClearsStatus() async -> Bool {
+        await waitUntil { [transport] in
+            guard let last = transport.profileSetCalls().last else { return false }
+            return transport.profilePayload(of: last)["status_text"] == ""
         }
     }
 }
