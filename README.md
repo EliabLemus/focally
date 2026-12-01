@@ -140,7 +140,7 @@ Fork → branch → PR. Keep it minimal — see [CONTRIBUTING.md](CONTRIBUTING.m
 Shipped and next live in [CHANGELOG.md](CHANGELOG.md). Current bets:
 
 - [x] Call detection keyed on real voice activity (v0.14.6–0.14.7)
-- [ ] Calendar-first call detection (see `openspec/changes/`)
+- [x] Calendar-first call detection (v0.14.0–0.14.7; spec in `openspec/changes/archive/`)
 - [ ] Multi-workspace Slack support
 
 ## License
