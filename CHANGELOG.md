@@ -5,6 +5,17 @@ All notable changes to Focally will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0).
 
+## [0.15.0] - 2026-12-01
+
+### Added
+- 🔗 **Multi-workspace Slack**: connect personal + company workspaces — presence, focus status, emoji and DND sync now fan out to every connected workspace, with per-workspace failure isolation (one dead token never blocks the others) and per-token rate-limit gates.
+- Settings → Integrations: workspace list with add (validated via `auth.test`), remove and set-primary; workspace name auto-detected; localized en/es/pt.
+- Migration-safe: the existing single-token setup becomes the primary workspace automatically; tokens live one-per-item in Keychain, never in plists.
+
+### Fixed
+- Call-presence quiet belt now samples voice activity on ALL input devices (a headset-only voice no longer expires a live sentinel-only call).
+- System DND is reconciled at app launch if a previous crash left it owned during a call, and silent no-effect shortcut releases now retry.
+
 ## [0.14.7] - 2026-12-01
 
 ### Fixed
