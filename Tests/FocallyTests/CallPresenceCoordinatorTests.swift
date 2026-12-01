@@ -467,6 +467,59 @@ final class CallPresenceCoordinatorTests {
         #expect(!slack.allWrites.contains(.restore)) // never clobbers the manual status
     }
 
+    // MARK: slack-clear-fallback — applyIdle stays thin; the service owns the fallback clear
+
+    @Test func callEndRestoreFallbackDoesNotDoubleClear() {
+        // The service already fell back to clearStatus() internally (outcome
+        // .clearedAsFallback) — the coordinator must NOT clear again.
+        let slack = RecordingSlackService()
+        slack.restoreOutcome = .clearedAsFallback
+        let coordinator = makeCoordinator(slack: slack, settings: CallDetectionSettings(uncorroboratedBrowserCapture: .call))
+
+        coordinator.callStarted(chrome)
+        coordinator.callEnded()
+
+        #expect(slack.allWrites.last == .restore)
+        #expect(!slack.allWrites.contains(.clearStatus))
+    }
+
+    @Test func callEndManualMismatchKeepsStatusWithoutClearing() {
+        let slack = RecordingSlackService()
+        slack.restoreOutcome = .keptManualStatus
+        let coordinator = makeCoordinator(slack: slack, settings: CallDetectionSettings(uncorroboratedBrowserCapture: .call))
+
+        coordinator.callStarted(chrome)
+        coordinator.callEnded()
+
+        #expect(slack.allWrites.last == .restore)
+        #expect(!slack.allWrites.contains(.clearStatus)) // user's manual status stays
+    }
+
+    @Test func callEndUnavailableOutcomeAlsoNeverClearsTwice() {
+        let slack = RecordingSlackService()
+        slack.restoreOutcome = .unavailable // e.g. token removed mid-call
+        let coordinator = makeCoordinator(slack: slack, settings: CallDetectionSettings(uncorroboratedBrowserCapture: .call))
+
+        coordinator.callStarted(chrome)
+        coordinator.callEnded()
+
+        #expect(slack.allWrites.last == .restore)
+        #expect(!slack.allWrites.contains(.clearStatus))
+    }
+
+    @Test func callEndWithoutStatusOverrideClearsDirectly() {
+        // didOverrideStatusForPresence never set (Slack disabled at call
+        // start) → applyIdle takes the direct clearStatus branch.
+        let slack = RecordingSlackService()
+        slack.isEnabled = false
+        let coordinator = makeCoordinator(slack: slack, settings: CallDetectionSettings(uncorroboratedBrowserCapture: .call))
+
+        coordinator.callStarted(chrome)
+        coordinator.callEnded()
+
+        #expect(slack.allWrites.filter { $0 == .clearStatus }.count == 1)
+    }
+
     // MARK: observable diagnostic events + local notice indication
 
     @Test func callPresenceEventCodesAreStaticDiagnosticCodes() {
@@ -480,6 +533,8 @@ final class CallPresenceCoordinatorTests {
         #expect(CallPresenceEvent.dndActivateRequested.rawValue == "dnd.activate:requested")
         #expect(CallPresenceEvent.sessionPauseRequested.rawValue == "session.pause:requested")
         #expect(CallPresenceEvent.sessionResumeRequested.rawValue == "session.resume:requested")
+        #expect(CallPresenceEvent.slackClearRequested.rawValue == "slack.clear:requested")
+        #expect(CallPresenceEvent.slackClearFailed.rawValue == "slack.clear:failed")
     }
 
     @Test func noticeTransitionEmitsCodeSequenceWithoutOSLog() {
@@ -607,6 +662,8 @@ private final class RecordingSlackService: PresenceSlackServicing {
     }
 
     var isEnabled = true
+    /// slack-clear-fallback: what the fake's restoreSavedStatus reports.
+    var restoreOutcome: SlackStatusRestoreOutcome = .restored
     private let acceptsDNDRequests: Bool
     private let confirmLiveResult: Bool
     private(set) var allWrites: [Write] = []
@@ -624,8 +681,9 @@ private final class RecordingSlackService: PresenceSlackServicing {
 
     func saveCurrentStatus() {}
 
-    func restoreSavedStatus() {
+    func restoreSavedStatus(completion: ((SlackStatusRestoreOutcome) -> Void)?) {
         allWrites.append(.restore)
+        completion?(restoreOutcome)
     }
 
     func confirmFocallyStatusStillLive(completion: @escaping (Bool) -> Void) {

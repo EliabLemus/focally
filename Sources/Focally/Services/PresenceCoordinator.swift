@@ -78,7 +78,10 @@ protocol PresenceSlackServicing: AnyObject {
     func disableSlackDND()
     // slack-presence-sync 6.1/6.2 — status restore & manual-override pause.
     func saveCurrentStatus()
-    func restoreSavedStatus()
+    /// slack-clear-fallback: restore reports what actually happened. Every
+    /// non-mismatch failure path falls back to `clearStatus()` inside the
+    /// service — callers never need to clear again on a failed restore.
+    func restoreSavedStatus(completion: ((SlackStatusRestoreOutcome) -> Void)?)
     /// True when the live Slack profile still shows the status Focally set
     /// (users.profile.get check). False → the user changed it manually and
     /// status sync pauses until the next presence transition (6.2).
@@ -88,12 +91,26 @@ protocol PresenceSlackServicing: AnyObject {
     func clearStatusSynchronously(timeoutSeconds: TimeInterval) -> Bool
 }
 
+/// slack-clear-fallback: what the end-of-call status restore did.
+enum SlackStatusRestoreOutcome: Equatable {
+    /// The user's saved status was written back.
+    case restored
+    /// Restore was impossible (no snapshot / fetch failed twice / restore
+    /// write failed) — `clearStatus()` ran instead.
+    case clearedAsFallback
+    /// The live status no longer matches what Focally set — the user changed
+    /// it manually mid-presence; it is kept as-is.
+    case keptManualStatus
+    /// Nothing could be done (e.g. no Slack token configured).
+    case unavailable
+}
+
 extension PresenceSlackServicing {
     /// Default for test fakes: no workspace emoji list loaded, so the
     /// unknown-shortcode warning (TASK-058) is silently skipped.
     var workspaceEmojiCodes: [String] { [] }
     func saveCurrentStatus() {}
-    func restoreSavedStatus() {}
+    func restoreSavedStatus(completion: ((SlackStatusRestoreOutcome) -> Void)?) { completion?(.restored) }
     func confirmFocallyStatusStillLive(completion: @escaping (Bool) -> Void) { completion(true) }
     func clearStatusSynchronously(timeoutSeconds: TimeInterval) -> Bool { false }
 }
@@ -473,7 +490,26 @@ final class DefaultPresenceCoordinator: PresenceCoordinating {
         // 6.1: restore (not clear) — but only what Focally overwrote; a manual
         // user status detected mid-presence was never overwritten (6.2).
         if didOverrideStatusForPresence && !slackStatusSyncPausedForPresence {
-            slackService.restoreSavedStatus()
+            // slack-clear-fallback: every non-mismatch failure path inside
+            // SlackService.restoreSavedStatus already falls back to
+            // clearStatus() (and emits slack.clear:requested). Deliberately
+            // NO second clearStatus() here — a "bad" outcome means the status
+            // was intentionally kept (manual change) or nothing is settable
+            // (no token). The completion only mirrors the outcome into the
+            // CallDetection log stream the owner triages.
+            slackService.restoreSavedStatus { [weak self] outcome in
+                guard let self else { return }
+                switch outcome {
+                case .restored:
+                    self.callEmojiLogger.info("Slack status restored after presence end")
+                case .clearedAsFallback:
+                    self.callEmojiLogger.warning("Slack call status cleared after failed restore")
+                case .keptManualStatus:
+                    self.callEmojiLogger.info("Slack status kept after presence end: changed manually mid-presence")
+                case .unavailable:
+                    self.callEmojiLogger.error("Slack status not cleared after presence end: no token")
+                }
+            }
         } else {
             slackService.clearStatus()
         }

@@ -21,6 +21,10 @@ enum CallPresenceEvent: String, Equatable, CaseIterable {
     /// Unknown-capture sentinel expired after the silent-input quiet window
     /// (call presence unpinned; end grace takes over).
     case sentinelExpired = "sentinel.expired:quiet_window"
+    /// End-of-call status clear requested (direct clear or restore fallback).
+    case slackClearRequested = "slack.clear:requested"
+    /// End-of-call status clear failed after all retry attempts.
+    case slackClearFailed = "slack.clear:failed"
 }
 
 /// Wrapper de OSLog para logging estructurado
@@ -112,6 +116,8 @@ final class Logger {
         case .sessionPauseRequested: osLogger.info("session.pause:requested")
         case .sessionResumeRequested: osLogger.info("session.resume:requested")
         case .sentinelExpired: osLogger.info("sentinel.expired:quiet_window")
+        case .slackClearRequested: osLogger.info("slack.clear:requested")
+        case .slackClearFailed: osLogger.error("slack.clear:failed")
         }
     }
 
