@@ -51,6 +51,58 @@ protocol CallProcessAttributing: AnyObject {
     func capturingBundleIdentifiers() -> [String]
 }
 
+// MARK: - Raw CoreAudio property seam (mock the audio-property layer in tests)
+
+/// Minimal read/write seam over the raw CoreAudio property calls used by the
+/// unknown-capture sentinel fallbacks. Production wraps the `AudioObject` C
+/// API; tests fake device/process tables. `nil` / `false` = the HAL answered
+/// with an error, which callers treat as "property unavailable".
+protocol AudioPropertyReading {
+    /// Array-of-object-ID property (device list, stream list, process list).
+    func objectList(_ objectID: AudioObjectID, selector: AudioObjectPropertySelector, scope: AudioObjectPropertyScope) -> [AudioObjectID]?
+    /// UInt32 property value; `nil` = query failed.
+    func u32Value(_ objectID: AudioObjectID, selector: AudioObjectPropertySelector, scope: AudioObjectPropertyScope) -> UInt32?
+    /// CFString property value (process bundle id); `nil` = query failed.
+    func stringValue(_ objectID: AudioObjectID, selector: AudioObjectPropertySelector) -> String?
+    /// UInt32 property write; `false` = set failed.
+    @discardableResult
+    func setU32Value(_ objectID: AudioObjectID, selector: AudioObjectPropertySelector, scope: AudioObjectPropertyScope, value: UInt32) -> Bool
+}
+
+/// Real HAL-backed reader — never used in tests.
+struct SystemAudioPropertyReader: AudioPropertyReading {
+    func objectList(_ objectID: AudioObjectID, selector: AudioObjectPropertySelector, scope: AudioObjectPropertyScope) -> [AudioObjectID]? {
+        var address = AudioObjectPropertyAddress(mSelector: selector, mScope: scope, mElement: kAudioObjectPropertyElementMain)
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(objectID, &address, 0, nil, &size) == noErr, size > 0 else { return nil }
+        var ids = [AudioObjectID](repeating: 0, count: Int(size) / MemoryLayout<AudioObjectID>.size)
+        guard AudioObjectGetPropertyData(objectID, &address, 0, nil, &size, &ids) == noErr else { return nil }
+        return ids
+    }
+
+    func u32Value(_ objectID: AudioObjectID, selector: AudioObjectPropertySelector, scope: AudioObjectPropertyScope) -> UInt32? {
+        var address = AudioObjectPropertyAddress(mSelector: selector, mScope: scope, mElement: kAudioObjectPropertyElementMain)
+        var value: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        guard AudioObjectGetPropertyData(objectID, &address, 0, nil, &size, &value) == noErr else { return nil }
+        return value
+    }
+
+    func stringValue(_ objectID: AudioObjectID, selector: AudioObjectPropertySelector) -> String? {
+        var address = AudioObjectPropertyAddress(mSelector: selector, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+        var value: CFString? = nil
+        var size = UInt32(MemoryLayout<CFString?>.size)
+        guard AudioObjectGetPropertyData(objectID, &address, 0, nil, &size, &value) == noErr else { return nil }
+        return value as String?
+    }
+
+    func setU32Value(_ objectID: AudioObjectID, selector: AudioObjectPropertySelector, scope: AudioObjectPropertyScope, value: UInt32) -> Bool {
+        var address = AudioObjectPropertyAddress(mSelector: selector, mScope: scope, mElement: kAudioObjectPropertyElementMain)
+        var writable = value
+        return AudioObjectSetPropertyData(objectID, &address, 0, nil, UInt32(MemoryLayout<UInt32>.size), &writable) == noErr
+    }
+}
+
 // MARK: - Detector
 
 /// Event-driven call detector. Zero scheduled work while idle: it only runs
@@ -61,6 +113,11 @@ final class MediaDeviceCallDetector: CaptureSignaling {
     static let debounceInterval: TimeInterval = 1.5
     static let startGraceInterval: TimeInterval = 3.0
     static let endGraceInterval: TimeInterval = 2.0
+    /// Quiet window for the unknown-capture sentinel belt: when the ONLY
+    /// attribution is the sentinel and the input side has been silent (no
+    /// voice activity) for this long, the sentinel is expired so output-only
+    /// playback cannot pin an ended call active forever.
+    static let sentinelQuietInterval: TimeInterval = 20.0
     /// Lightweight heartbeat while a call is active. CoreAudio listeners do NOT
     /// fire when an existing process starts/stops capturing (and on Tahoe
     /// `IsRunningInput` listeners never fire at all), so active calls are
@@ -73,6 +130,10 @@ final class MediaDeviceCallDetector: CaptureSignaling {
     private let clientFilter: CallProcessAttributor
     private let outputBundleProbe: () -> [String]
     private let cameraProbe: () -> Bool
+    /// Samples "input level above silence" for the sentinel quiet belt
+    /// (voice-activity on the first input device). `nil` = level sampling
+    /// unavailable on the hardware → the belt is skipped.
+    private let voiceActivityProbe: () -> Bool?
     private let now: () -> Date
     private let schedule: (TimeInterval, @escaping @MainActor () -> Void) -> Void
     private let cancel: (UUID) -> Void
@@ -94,6 +155,10 @@ final class MediaDeviceCallDetector: CaptureSignaling {
     private var pendingEndID: UUID?
     private var pendingStartClient: CallClient?
     private var heartbeatID: UUID?
+    /// Start of the current silent-input stretch while the unknown-capture
+    /// sentinel is the only attribution (sentinel quiet belt). `nil` = no
+    /// quiet stretch in progress.
+    private var sentinelQuietSince: Date?
     // Debug instrumentation for the idle-resource check: counts evaluations.
     private(set) var evaluationCount = 0
 
@@ -103,6 +168,7 @@ final class MediaDeviceCallDetector: CaptureSignaling {
         clientFilter: CallProcessAttributor = CallProcessAttributor(),
         outputBundleProbe: @escaping () -> [String] = { SystemCallProcessAttributor.outputBundleIdentifiers() },
         cameraProbe: @escaping () -> Bool = { SystemMediaDeviceListener.anyCameraRunning() },
+        voiceActivityProbe: @escaping () -> Bool? = { SystemCallProcessAttributor.firstInputDeviceVoiceDetected() },
         now: @escaping () -> Date = Date.init,
         schedule: @escaping (TimeInterval, @escaping @MainActor () -> Void) -> Void = { delay, action in
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) { action() }
@@ -114,6 +180,7 @@ final class MediaDeviceCallDetector: CaptureSignaling {
         self.clientFilter = clientFilter
         self.outputBundleProbe = outputBundleProbe
         self.cameraProbe = cameraProbe
+        self.voiceActivityProbe = voiceActivityProbe
         self.now = now
         self.schedule = schedule
         self.cancel = cancel
@@ -154,6 +221,7 @@ final class MediaDeviceCallDetector: CaptureSignaling {
         cancelPending(pendingStartID); pendingStartID = nil; pendingStartClient = nil
         cancelPending(pendingEndID); pendingEndID = nil
         cancelHeartbeat()
+        sentinelQuietSince = nil
         lastKnownClients = []
         isCallActive = false
     }
@@ -259,7 +327,37 @@ final class MediaDeviceCallDetector: CaptureSignaling {
     }
 
     private func deviceListenerDeviceClients() -> [String] {
-        attributor.capturingBundleIdentifiers()
+        applyingSentinelQuietBelt(to: attributor.capturingBundleIdentifiers())
+    }
+
+    /// Silence belt for the unknown-capture sentinel. When the ONLY
+    /// attribution is the sentinel (process-level input truth with no bundle,
+    /// or the device-level fallback) and the input side has been silent for
+    /// `sentinelQuietInterval`, the sentinel is treated as expired: the
+    /// client list drops it and the normal end-grace path emits call end.
+    /// Expiry is sticky while input stays silent, so the end-confirmation
+    /// re-query agrees; voice (or any real bundle attribution) re-arms it.
+    /// Level sampling unavailable (`nil`) skips the belt — existing behavior.
+    private func applyingSentinelQuietBelt(to bundles: [String]) -> [String] {
+        guard bundles == [SystemCallProcessAttributor.unknownCaptureSentinel] else {
+            sentinelQuietSince = nil
+            return bundles
+        }
+        guard let inputActive = voiceActivityProbe() else { return bundles }
+        guard inputActive else {
+            let nowDate = now()
+            if let since = sentinelQuietSince {
+                if nowDate.timeIntervalSince(since) >= Self.sentinelQuietInterval {
+                    logger.callPresenceEvent(.sentinelExpired)
+                    return []
+                }
+            } else {
+                sentinelQuietSince = nowDate
+            }
+            return bundles
+        }
+        sentinelQuietSince = nil
+        return bundles
     }
 
     private func confirmCallStart(_ client: CallClient) {
@@ -611,9 +709,16 @@ final class SystemMediaDeviceListener: MediaDeviceListening {
 @MainActor
 final class SystemCallProcessAttributor: CallProcessAttributing {
     private let baseAttributor: CallProcessAttributor
+    /// Raw CoreAudio property seam — injected as a fake in tests, real HAL in
+    /// production.
+    private let reader: AudioPropertyReading
 
-    init(baseAttributor: CallProcessAttributor = CallProcessAttributor()) {
+    init(
+        baseAttributor: CallProcessAttributor = CallProcessAttributor(),
+        reader: AudioPropertyReading = SystemAudioPropertyReader()
+    ) {
         self.baseAttributor = baseAttributor
+        self.reader = reader
     }
 
     static let unknownCaptureSentinel = "unknown.capture"
@@ -623,63 +728,39 @@ final class SystemCallProcessAttributor: CallProcessAttributing {
         // Documented API (AudioHardware.h): kAudioHardwarePropertyProcessObjectList
         // ('prs#'). The 'pobj' selector does NOT exist in the SDK — it only
         // aliases on some macOS versions and fails outright on macOS 15.x.
-        var address = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyProcessObjectList,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
         // coreaudiod on 15.7 can return transient '!obj'/'!sz?' for fresh state —
-        // retry a few times before giving up.
+        // retry a few times before giving up. A transient empty process list is
+        // indistinguishable from a failed query, so both retry then fall back.
         for attempt in 0..<3 {
-            var size: UInt32 = 0
-            let sizeStatus = AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size)
-            guard sizeStatus == noErr else {
-                if attempt == 2 {
-                    return Self.fallbackClients(queryFailed: true, anyInputDeviceRunning: Self.anyInputDeviceRunning())
-                }
-                usleep(20_000)
-                continue
+            if let processIDs = reader.objectList(
+                AudioObjectID(kAudioObjectSystemObject),
+                selector: kAudioHardwarePropertyProcessObjectList,
+                scope: kAudioObjectPropertyScopeGlobal
+            ), !processIDs.isEmpty {
+                return Self.capturingBundles(processIDs: processIDs, reader: reader)
             }
-            guard size > 0 else {
-                // ponytail: transient empty process list from coreaudiod (15.7)
-                // is indistinguishable from a failed query — retry, then fall
-                // back to the device-running heuristic. Per-query loop cap 3.
-                if attempt == 2 {
-                    return Self.fallbackClients(queryFailed: true, anyInputDeviceRunning: Self.anyInputDeviceRunning())
-                }
-                usleep(20_000)
-                continue
-            }
-            var processIDs = [AudioObjectID](repeating: 0, count: Int(size) / MemoryLayout<AudioObjectID>.size)
-            if AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size, &processIDs) == noErr {
-                return Self.capturingBundles(processIDs: processIDs)
+            if attempt == 2 {
+                return Self.fallbackClients(queryFailed: true, anyInputDeviceRunning: Self.anyInputDeviceRunning(reader: reader))
             }
             usleep(20_000)
         }
-        return Self.fallbackClients(queryFailed: true, anyInputDeviceRunning: Self.anyInputDeviceRunning())
+        return Self.fallbackClients(queryFailed: true, anyInputDeviceRunning: Self.anyInputDeviceRunning(reader: reader))
     }
 
-    private static func capturingBundles(processIDs: [AudioObjectID]) -> [String] {
-        var inputAddress = AudioObjectPropertyAddress(
-            mSelector: kAudioProcessPropertyIsRunningInput,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
+    private static func capturingBundles(processIDs: [AudioObjectID], reader: AudioPropertyReading) -> [String] {
         var bundleIDs: [String] = []
         var anyProcessInput = false
         for processID in processIDs {
-            var isRunning: UInt32 = 0
-            var runningSize = UInt32(MemoryLayout<UInt32>.size)
-            guard AudioObjectGetPropertyData(processID, &inputAddress, 0, nil, &runningSize, &isRunning) == noErr, isRunning != 0 else {
+            guard reader.u32Value(processID, selector: kAudioProcessPropertyIsRunningInput, scope: kAudioObjectPropertyScopeGlobal) == 1 else {
                 continue
             }
             // Process-level truth: SOME process reports input running even if
             // bundle extraction fails. Never infer this from device state — on
             // macOS 26 `DeviceIsRunningSomewhere` ignores its scope and reports
-            // true for output-only devices playing audio, which pinned ended
+            // true for duplex devices merely playing output, which pinned ended
             // calls active forever via the sentinel below.
             anyProcessInput = true
-            if let bundleID = Self.bundleIdentifier(for: processID) {
+            if let bundleID = Self.bundleIdentifier(for: processID, reader: reader) {
                 bundleIDs.append(bundleID)
             }
         }
@@ -728,7 +809,7 @@ final class SystemCallProcessAttributor: CallProcessAttributing {
             guard AudioObjectGetPropertyData(processID, &outputAddress, 0, nil, &runningSize, &isRunning) == noErr, isRunning != 0 else {
                 continue
             }
-            if let bundleID = bundleIdentifier(for: processID) {
+            if let bundleID = bundleIdentifier(for: processID, reader: SystemAudioPropertyReader()) {
                 bundleIDs.append(bundleID)
             }
         }
@@ -743,77 +824,92 @@ final class SystemCallProcessAttributor: CallProcessAttributing {
         return anyInputDeviceRunning ? [unknownCaptureSentinel] : []
     }
 
-    /// True when at least one audio INPUT device is currently running somewhere.
-    /// Output-only devices (speakers playing music) must not count — they would
-    /// keep the unknown-capture sentinel alive after a call ends and pin the
-    /// call active forever.
-    nonisolated static func anyInputDeviceRunning() -> Bool {
-        var address = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyDevices,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        var size: UInt32 = 0
-        guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size) == noErr, size > 0 else {
-            return false
-        }
-        var deviceIDs = [AudioObjectID](repeating: 0, count: Int(size) / MemoryLayout<AudioObjectID>.size)
-        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size, &deviceIDs) == noErr else {
-            return false
-        }
-        var inputAddress = AudioObjectPropertyAddress(
-            mSelector: kAudioDevicePropertyStreams,
-            mScope: kAudioObjectPropertyScopeInput,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        var runningAddress = AudioObjectPropertyAddress(
-            mSelector: kAudioDevicePropertyDeviceIsRunningSomewhere,
-            // Input scope: a duplex device (headset) playing OUTPUT after a call
-            // must not count as input capture — global scope would keep the
-            // unknown-capture sentinel alive and pin the call active.
-            mScope: kAudioObjectPropertyScopeInput,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        return deviceIDs.contains { id in
-            var streams: UInt32 = 0
-            var streamSize = UInt32(MemoryLayout<UInt32>.size)
-            guard AudioObjectGetPropertyDataSize(id, &inputAddress, 0, nil, &streamSize) == noErr, streamSize > 0 else {
-                return false
+    /// True when at least one audio INPUT device is actually running INPUT.
+    /// v0.14.5 bug (owner-confirmed): `kAudioDevicePropertyDeviceIsRunningSomewhere`
+    /// ignores its scope qualifier on macOS 26, so a duplex device (built-in
+    /// mic+speakers) merely playing OUTPUT reported input-running via the
+    /// input-scope query and re-pinned the ended call's unknown-capture
+    /// sentinel forever. Per-stream `'gone'` queries on stream objects are not
+    /// supported by the HAL (they answer 'who?' — live-verified), so when the
+    /// per-stream truth is unavailable the device-level flag is only trusted
+    /// when the input side is provably live: VAD state is 1 only when input
+    /// audio is actively running AND (echo-cancelled) voice is detected, so
+    /// output-only playback can never satisfy it.
+    nonisolated static func anyInputDeviceRunning(reader: AudioPropertyReading = SystemAudioPropertyReader()) -> Bool {
+        guard let deviceIDs = reader.objectList(
+            AudioObjectID(kAudioObjectSystemObject),
+            selector: kAudioHardwarePropertyDevices,
+            scope: kAudioObjectPropertyScopeGlobal
+        ) else { return false }
+        for deviceID in deviceIDs {
+            guard let inputStreams = reader.objectList(
+                deviceID,
+                selector: kAudioDevicePropertyStreams,
+                scope: kAudioObjectPropertyScopeInput
+            ), !inputStreams.isEmpty else { continue }
+            // Per-stream truth first: if the HAL ever supports 'gone' on stream
+            // objects, the input stream's own running state is authoritative.
+            if inputStreams.contains(where: { streamID in
+                reader.u32Value(streamID, selector: kAudioDevicePropertyDeviceIsRunningSomewhere, scope: kAudioObjectPropertyScopeInput) == 1
+            }) {
+                return true
             }
-            var isRunning: UInt32 = 0
-            var runningSize = UInt32(MemoryLayout<UInt32>.size)
-            return AudioObjectGetPropertyData(id, &runningAddress, 0, nil, &runningSize, &isRunning) == noErr
-                && isRunning != 0
+            // Device-level 'gone' (scope-ignored on macOS 26) only counts when
+            // input is provably live: voice activity above silence.
+            if reader.u32Value(deviceID, selector: kAudioDevicePropertyDeviceIsRunningSomewhere, scope: kAudioObjectPropertyScopeInput) == 1,
+               inputVoiceDetected(on: deviceID, reader: reader) == true {
+                return true
+            }
         }
+        return false
     }
 
-    private nonisolated static func bundleIdentifier(for processObjectID: AudioObjectID) -> String? {
+    /// Input-level truth for the device-level fallback: the documented
+    /// read-only `kAudioDevicePropertyVoiceActivityDetectionState` is 1 only
+    /// when input audio is actively running AND voice is above silence
+    /// (echo-cancelled — output playback does not satisfy it). VAD must be
+    /// enabled for the state to be analyzed. Returns `nil` when the device
+    /// does not implement VAD (belt callers skip, per the fix spec).
+    nonisolated static func inputVoiceDetected(on deviceID: AudioObjectID, reader: AudioPropertyReading) -> Bool? {
+        if reader.u32Value(deviceID, selector: kAudioDevicePropertyVoiceActivityDetectionEnable, scope: kAudioObjectPropertyScopeInput) != 1 {
+            reader.setU32Value(deviceID, selector: kAudioDevicePropertyVoiceActivityDetectionEnable, scope: kAudioObjectPropertyScopeInput, value: 1)
+        }
+        guard let state = reader.u32Value(deviceID, selector: kAudioDevicePropertyVoiceActivityDetectionState, scope: kAudioObjectPropertyScopeInput) else {
+            return nil
+        }
+        return state != 0
+    }
+
+    /// Sentinel-belt default sample point ("attributed/first input device"):
+    /// the first device with input streams. `nil` = no input device or VAD
+    /// unavailable → the belt is skipped.
+    nonisolated static func firstInputDeviceVoiceDetected() -> Bool? {
+        let reader = SystemAudioPropertyReader()
+        guard let deviceIDs = reader.objectList(
+            AudioObjectID(kAudioObjectSystemObject),
+            selector: kAudioHardwarePropertyDevices,
+            scope: kAudioObjectPropertyScopeGlobal
+        ) else { return nil }
+        for deviceID in deviceIDs {
+            if let streams = reader.objectList(deviceID, selector: kAudioDevicePropertyStreams, scope: kAudioObjectPropertyScopeInput), !streams.isEmpty {
+                return inputVoiceDetected(on: deviceID, reader: reader)
+            }
+        }
+        return nil
+    }
+
+    private nonisolated static func bundleIdentifier(for processObjectID: AudioObjectID, reader: AudioPropertyReading) -> String? {
         // Documented path (AudioHardware.h): kAudioProcessPropertyBundleID
         // ('pbid') returns the CFString bundle id for a process object. The
         // "process object id == pid" assumption is NOT part of the API contract;
         // keep the pid lookup only as a fallback.
-        var bundleAddress = AudioObjectPropertyAddress(
-            mSelector: kAudioProcessPropertyBundleID,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        var bundle: CFString? = nil
-        var bundleSize = UInt32(MemoryLayout<CFString?>.size)
-        if AudioObjectGetPropertyData(processObjectID, &bundleAddress, 0, nil, &bundleSize, &bundle) == noErr,
-           let bundleID = bundle as String? {
+        if let bundleID = reader.stringValue(processObjectID, selector: kAudioProcessPropertyBundleID) {
             return bundleID
         }
-        var pidAddress = AudioObjectPropertyAddress(
-            mSelector: kAudioProcessPropertyPID,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        var pid: pid_t = -1
-        var pidSize = UInt32(MemoryLayout<pid_t>.size)
-        guard AudioObjectGetPropertyData(processObjectID, &pidAddress, 0, nil, &pidSize, &pid) == noErr, pid > 0 else {
+        guard let rawPID = reader.u32Value(processObjectID, selector: kAudioProcessPropertyPID, scope: kAudioObjectPropertyScopeGlobal), rawPID > 0 else {
             return nil
         }
-        return NSRunningApplication(processIdentifier: pid)?.bundleIdentifier
+        return NSRunningApplication(processIdentifier: pid_t(clamping: rawPID))?.bundleIdentifier
     }
 
     func attributedClients(fromBundleIdentifiers bundleIDs: [String]) -> [CallClient] {

@@ -18,6 +18,9 @@ enum CallPresenceEvent: String, Equatable, CaseIterable {
     case dndActivateRequested = "dnd.activate:requested"
     case sessionPauseRequested = "session.pause:requested"
     case sessionResumeRequested = "session.resume:requested"
+    /// Unknown-capture sentinel expired after the silent-input quiet window
+    /// (call presence unpinned; end grace takes over).
+    case sentinelExpired = "sentinel.expired:quiet_window"
 }
 
 /// Wrapper de OSLog para logging estructurado
@@ -108,6 +111,7 @@ final class Logger {
         case .dndActivateRequested: osLogger.info("dnd.activate:requested")
         case .sessionPauseRequested: osLogger.info("session.pause:requested")
         case .sessionResumeRequested: osLogger.info("session.resume:requested")
+        case .sentinelExpired: osLogger.info("sentinel.expired:quiet_window")
         }
     }
 
