@@ -100,6 +100,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         dndService.reliabilityService = dndReliabilityService
         // 4.2: the coordinator's DND ownership ledger is the reliability service.
         presenceCoordinator.dndOwnershipLedger = dndReliabilityService
+        // slack-presence-sync 6.4: a crash during a call can leave Focally-owned
+        // DND on; the persisted marker distinguishes it from the user's manual
+        // Focus. A restored focus session may own the DND, so it is skipped.
+        dndReliabilityService.reconcileOwnedSystemDNDAtLaunch(hasActiveRestoredSession: timerService.hasActiveSession)
         // Task 2.1: the coordinator singleton is built before timerService
         // exists — attach it now so calls pause/resume the focus session.
         presenceCoordinator.attachSessionController(timerService)
