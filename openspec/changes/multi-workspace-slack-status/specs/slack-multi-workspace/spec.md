@@ -34,7 +34,7 @@ El sistema SHALL, en la primera lectura de la lista de workspaces (cuando no hay
 - **THEN**:
   1. se crea un workspace con `isPrimary == true` y id estable (UUID persistido)
   2. el token queda legible en la clave `slack-token.<id-creado>` con valor `xoxp-A`
-  3. el ítem legacy `slack-token` se elimina
+  3. el ítem legacy `slack-token` se elimina SOLO tras confirmar (`errSecSuccess`) que el token quedó persistido bajo la nueva clave — si el save falla, el legacy se conserva intacto y la migración se reintenta en el próximo arranque (nunca se pierde el token del usuario)
   4. la metadata se persiste, de modo que una segunda lectura devuelve el mismo workspace sin volver a tocar el ítem legacy (que ya no existe)
 
 #### Scenario: Instalación limpia y instalaciones ya migradas

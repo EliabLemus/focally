@@ -76,6 +76,7 @@
 		5C18AC7C88649F6DEC33110A /* UnknownCaptureSentinelTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6930AF39D166C06CBA9789CB /* UnknownCaptureSentinelTests.swift */; };
 		5E87D1D1B723D8B59DE9F6AB /* SoundPlayerServiceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 494DE7CEACDD86B5D1F6D271 /* SoundPlayerServiceTests.swift */; };
 		5F838DC6DC730CF3D6EA46D9 /* FocallyColors.swift in Sources */ = {isa = PBXBuildFile; fileRef = 440DA683BDD9156AD84D322C /* FocallyColors.swift */; };
+		60B96FDF6A02781B1F27834C /* SlackWorkspaceStoreTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D2893EB9C6E383DDF3AE96E1 /* SlackWorkspaceStoreTests.swift */; };
 		611D1558627CFBC662CC3EC2 /* SessionPersistenceServiceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4A3435CC028CEF24160086E2 /* SessionPersistenceServiceTests.swift */; };
 		62800918C6A9ABAF71CE9F6C /* AppearanceSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F09389E957ADEB70D2BD6A48 /* AppearanceSettingsView.swift */; };
 		63A648A7E8ACFA991912B86D /* Logger.swift in Sources */ = {isa = PBXBuildFile; fileRef = 867AE7AACA30C0FD8D4ABA7E /* Logger.swift */; };
@@ -117,6 +118,7 @@
 		9BED537420F05DA734F06B44 /* StartPomodoroSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = F285E162AEBD02846125E8D5 /* StartPomodoroSheet.swift */; };
 		9D6DB5388C88D7DDB0AF8655 /* PermissionService.swift in Sources */ = {isa = PBXBuildFile; fileRef = DD86686DB30D916F1B8BA083 /* PermissionService.swift */; };
 		A2A63082CABD524DF29ADA0B /* CallDetectionSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C7C235CB595E612453EEA911 /* CallDetectionSettingsView.swift */; };
+		A33E3FC89CBC85511E7E4D74 /* SlackMultiWorkspaceFanOutTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0C105BCF4B4C3B239699A7DA /* SlackMultiWorkspaceFanOutTests.swift */; };
 		A4BCEF88FB16AD5D962BFACC /* TaskService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 54F244847761F27693DC9848 /* TaskService.swift */; };
 		A5C5DDFD64A5AA925679A34B /* AboutSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = FADCCBBE20EDDDB13F223879 /* AboutSettingsView.swift */; };
 		A9F5BE2EACA5842550643E95 /* CallClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6A5A10AF6D400717E42C7D19 /* CallClient.swift */; };
@@ -192,6 +194,7 @@
 		094ACF4CCDAE678B0F17C701 /* es */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = es; path = es.lproj/Localizable.strings; sourceTree = "<group>"; };
 		09C970E080ECA16E573C5DB4 /* FocallyTheme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FocallyTheme.swift; sourceTree = "<group>"; };
 		0BDD8975948D7ADA1DC629EF /* FocusTypesService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FocusTypesService.swift; sourceTree = "<group>"; };
+		0C105BCF4B4C3B239699A7DA /* SlackMultiWorkspaceFanOutTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SlackMultiWorkspaceFanOutTests.swift; sourceTree = "<group>"; };
 		0DEA92C31BB1683C614672E5 /* focally-focus-off-signed.shortcut */ = {isa = PBXFileReference; path = "focally-focus-off-signed.shortcut"; sourceTree = "<group>"; };
 		1032F662E9204A6D804DD2EF /* FocusTimerService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FocusTimerService.swift; sourceTree = "<group>"; };
 		11B301A9C51825B582FF1BC7 /* DNDReliabilityService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DNDReliabilityService.swift; sourceTree = "<group>"; };
@@ -325,6 +328,7 @@
 		CE4A33A10E33CF3C551D6C4B /* EmojiUsageTrackerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EmojiUsageTrackerTests.swift; sourceTree = "<group>"; };
 		CE97A0C0BBC4E27B49C8967D /* pt */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = pt; path = pt.lproj/Localizable.strings; sourceTree = "<group>"; };
 		D1284C85CCD279FD11125147 /* focally-focus-on-signed.shortcut */ = {isa = PBXFileReference; path = "focally-focus-on-signed.shortcut"; sourceTree = "<group>"; };
+		D2893EB9C6E383DDF3AE96E1 /* SlackWorkspaceStoreTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SlackWorkspaceStoreTests.swift; sourceTree = "<group>"; };
 		DA5FBFE134F2E3538C855A77 /* MetricsPage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MetricsPage.swift; sourceTree = "<group>"; };
 		DBCD3DCC70DE5D341C87D62E /* PersistedCalendarMetricsDraft.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PersistedCalendarMetricsDraft.swift; sourceTree = "<group>"; };
 		DD86686DB30D916F1B8BA083 /* PermissionService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PermissionService.swift; sourceTree = "<group>"; };
@@ -492,10 +496,12 @@
 				1C18F5B206E8657516539F2E /* SimpleTests.swift */,
 				4F53D54297E21EE89739D230 /* SlackAPIClientTests.swift */,
 				02B7B3A5413B2847A38010AB /* SlackErrorTests.swift */,
+				0C105BCF4B4C3B239699A7DA /* SlackMultiWorkspaceFanOutTests.swift */,
 				4F788EADA3D23ADE8FB8420A /* SlackOperationStateTests.swift */,
 				F8A166401D4CE1B53CAC830D /* SlackServiceEmojiTests.swift */,
 				CB15EBD18D837EBD03246513 /* SlackServiceSingletonTests.swift */,
 				840CA61861CB7CA4F38161B0 /* SlackStatusRestoreTests.swift */,
+				D2893EB9C6E383DDF3AE96E1 /* SlackWorkspaceStoreTests.swift */,
 				494DE7CEACDD86B5D1F6D271 /* SoundPlayerServiceTests.swift */,
 				382FFBBFCA6607343E1CA3AC /* StatusTitleAssignerTests.swift */,
 				74F5B81E3625E6C627F85B27 /* TaskBindingTests.swift */,
@@ -978,10 +984,12 @@
 				B089356893019F08B27B5734 /* SimpleTests.swift in Sources */,
 				7821F163AE83954C88484058 /* SlackAPIClientTests.swift in Sources */,
 				9455C0793452F9D73126FB72 /* SlackErrorTests.swift in Sources */,
+				A33E3FC89CBC85511E7E4D74 /* SlackMultiWorkspaceFanOutTests.swift in Sources */,
 				BF998B6FDF2F7AFBE2309B75 /* SlackOperationStateTests.swift in Sources */,
 				4A71B77749BFC19FA117E9D1 /* SlackServiceEmojiTests.swift in Sources */,
 				514A298887A5C0137A1FE5FA /* SlackServiceSingletonTests.swift in Sources */,
 				11DB28C02DD90D2DE2D8A81C /* SlackStatusRestoreTests.swift in Sources */,
+				60B96FDF6A02781B1F27834C /* SlackWorkspaceStoreTests.swift in Sources */,
 				5E87D1D1B723D8B59DE9F6AB /* SoundPlayerServiceTests.swift in Sources */,
 				4683E849AD08C7A96C6BE70A /* StatusTitleAssignerTests.swift in Sources */,
 				283DF8DFE65B15F0D4CBD41A /* TaskBindingTests.swift in Sources */,

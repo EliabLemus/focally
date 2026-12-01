@@ -8,6 +8,7 @@ struct IntegrationsSettingsView: View {
     @Environment(AppLanguage.self) private var appLanguage
 
     @State private var slackToken = ""
+    @State private var showAddWorkspace = false
 
     var body: some View {
         VStack(spacing: FocallySpacing.large) {
@@ -195,9 +196,72 @@ struct IntegrationsSettingsView: View {
                 }
             }
 
+            // multi-workspace-slack: lista de workspaces conectados.
+            if !slackService.workspaces.isEmpty {
+                workspaceList
+            }
+
         }
         .padding(FocallySpacing.large)
         .focallyGlassCard()
+        .sheet(isPresented: $showAddWorkspace) {
+            AddSlackWorkspaceSheet()
+        }
+    }
+
+    /// multi-workspace-slack: filas por workspace (badge Primario, marcar
+    /// primario, quitar) + alta reutilizando el flujo de token.
+    private var workspaceList: some View {
+        VStack(alignment: .leading, spacing: FocallySpacing.small) {
+            LocalizedText("integrations_slack_workspaces_title")
+                .font(.focallyBodyBold)
+                .foregroundStyle(Color.focallyOnSurface)
+
+            ForEach(slackService.workspaces) { workspace in
+                HStack(spacing: FocallySpacing.small) {
+                    Image(systemName: workspace.isPrimary ? "star.circle.fill" : "circle.grid2x2")
+                        .foregroundStyle(workspace.isPrimary ? Color.focallyPrimary : Color.focallyOnSurfaceVariant)
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(workspace.name)
+                            .font(.focallyBody)
+                            .foregroundStyle(Color.focallyOnSurface)
+                        if workspace.isPrimary {
+                            LocalizedText("integrations_slack_workspace_primary")
+                                .font(.focallyCaption)
+                                .foregroundStyle(Color.focallyPrimary)
+                        }
+                    }
+
+                    Spacer()
+
+                    if !workspace.isPrimary {
+                        Button(appLanguage.localizedString("integrations_slack_set_primary")) {
+                            slackService.setPrimaryWorkspace(id: workspace.id)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+
+                    Button(appLanguage.localizedString("integrations_slack_remove_workspace")) {
+                        slackService.removeWorkspace(id: workspace.id)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+            }
+
+            Button {
+                showAddWorkspace = true
+            } label: {
+                HStack(spacing: FocallySpacing.extraSmall) {
+                    Image(systemName: "plus.circle.fill")
+                    LocalizedText("integrations_slack_add_workspace")
+                }
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+        }
     }
 
     private var automationCard: some View {
@@ -372,5 +436,92 @@ struct IntegrationsSettingsView: View {
     private func secondaryButton(_ title: String, action: @escaping () -> Void) -> some View {
         Button(title, action: action)
             .buttonStyle(.bordered)
+    }
+}
+
+/// multi-workspace-slack: alta de workspace reutilizando el flujo de captura
+/// de token (campo seguro + validación `auth.test`); el nombre se autocompleta
+/// con el `team` reportado por la validación cuando el usuario no escribe uno.
+private struct AddSlackWorkspaceSheet: View {
+    @Environment(SlackService.self) private var slackService
+    @Environment(AppLanguage.self) private var appLanguage
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var token = ""
+    @State private var name = ""
+    @State private var isAdding = false
+    @State private var failureMessage: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: FocallySpacing.medium) {
+            LocalizedText("integrations_slack_add_workspace_title")
+                .font(.focallyBodyBold)
+                .foregroundStyle(Color.focallyOnSurface)
+
+            SecureField("xoxp-...", text: $token)
+                .textFieldStyle(.roundedBorder)
+
+            TextField(appLanguage.localizedString("integrations_slack_workspace_name"), text: $name)
+                .textFieldStyle(.roundedBorder)
+
+            LocalizedText("integrations_slack_add_workspace_help")
+                .font(.focallyCaption)
+                .foregroundStyle(Color.focallyOnSurfaceVariant)
+
+            if !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+               !token.hasPrefix("xoxp-") && !token.hasPrefix("xoxb-") {
+                LocalizedText("integrations_invalid_format")
+                    .font(.focallyCaption)
+                    .foregroundStyle(Color.focallyError)
+            }
+
+            if let failureMessage {
+                Text(failureMessage)
+                    .font(.focallyCaption)
+                    .foregroundStyle(Color.focallyError)
+            }
+
+            HStack(spacing: FocallySpacing.small) {
+                if isAdding {
+                    ProgressView()
+                        .controlSize(.small)
+                }
+                Spacer()
+                Button(appLanguage.localizedString("general_cancel")) {
+                    dismiss()
+                }
+                .buttonStyle(.bordered)
+                Button(appLanguage.localizedString("integrations_slack_add")) {
+                    add()
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(
+                    token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isAdding
+                )
+            }
+        }
+        .padding(FocallySpacing.large)
+        .frame(width: 380)
+    }
+
+    private func add() {
+        let candidate = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !candidate.isEmpty, !isAdding else { return }
+        isAdding = true
+        failureMessage = nil
+        slackService.validateWorkspaceToken(candidate) { result in
+            isAdding = false
+            switch result {
+            case .failure(let error):
+                failureMessage = error.displayMessage
+            case .success(let teamName):
+                let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+                let resolvedName = trimmedName.isEmpty
+                    ? (teamName.flatMap { $0.isEmpty ? nil : $0 } ?? "Slack")
+                    : trimmedName
+                slackService.addWorkspace(name: resolvedName, token: candidate)
+                dismiss()
+            }
+        }
     }
 }

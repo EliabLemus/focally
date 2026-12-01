@@ -173,6 +173,15 @@
 "integrations_shortcuts_installed" = "Atalhos instalados";
 "integrations_install_shortcuts" = "Instalar Atalhos";
 "integrations_refresh" = "Atualizar";
+"integrations_slack_workspaces_title" = "Espaços de trabalho";
+"integrations_slack_workspace_primary" = "Principal";
+"integrations_slack_set_primary" = "Definir principal";
+"integrations_slack_remove_workspace" = "Remover";
+"integrations_slack_add_workspace" = "Adicionar espaço de trabalho";
+"integrations_slack_add_workspace_title" = "Adicionar espaço de trabalho do Slack";
+"integrations_slack_add_workspace_help" = "O nome é preenchido automaticamente com a equipe reportada pelo auth.test.";
+"integrations_slack_workspace_name" = "Nome do espaço (opcional)";
+"integrations_slack_add" = "Adicionar";
 "integrations_connected" = "Conectado";
 "integrations_disconnected" = "Desconectado";
 "integrations_connected_check" = "Conectado ✓";
