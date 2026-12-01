@@ -168,7 +168,7 @@ final class MediaDeviceCallDetector: CaptureSignaling {
         clientFilter: CallProcessAttributor = CallProcessAttributor(),
         outputBundleProbe: @escaping () -> [String] = { SystemCallProcessAttributor.outputBundleIdentifiers() },
         cameraProbe: @escaping () -> Bool = { SystemMediaDeviceListener.anyCameraRunning() },
-        voiceActivityProbe: @escaping () -> Bool? = { SystemCallProcessAttributor.firstInputDeviceVoiceDetected() },
+        voiceActivityProbe: @escaping () -> Bool? = { SystemCallProcessAttributor.anyInputDeviceVoiceDetected() },
         now: @escaping () -> Date = Date.init,
         schedule: @escaping (TimeInterval, @escaping @MainActor () -> Void) -> Void = { delay, action in
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) { action() }
@@ -880,22 +880,33 @@ final class SystemCallProcessAttributor: CallProcessAttributing {
         return state != 0
     }
 
-    /// Sentinel-belt default sample point ("attributed/first input device"):
-    /// the first device with input streams. `nil` = no input device or VAD
-    /// unavailable → the belt is skipped.
-    nonisolated static func firstInputDeviceVoiceDetected() -> Bool? {
-        let reader = SystemAudioPropertyReader()
+    /// Sentinel-belt default sample point: voice activity on ANY input
+    /// device. The live capture can sit on a non-first device (e.g. a
+    /// headset while the built-in mic stays silent), and sampling only the
+    /// first device would expire a live sentinel-only call at the quiet
+    /// window. `true` = voice above silence somewhere; `false` = at least
+    /// one input device reports VAD and none has voice; `nil` = no input
+    /// device or VAD unavailable on all of them → the belt is skipped.
+    nonisolated static func anyInputDeviceVoiceDetected(reader: AudioPropertyReading = SystemAudioPropertyReader()) -> Bool? {
         guard let deviceIDs = reader.objectList(
             AudioObjectID(kAudioObjectSystemObject),
             selector: kAudioHardwarePropertyDevices,
             scope: kAudioObjectPropertyScopeGlobal
         ) else { return nil }
+        var anyVADCapable = false
         for deviceID in deviceIDs {
-            if let streams = reader.objectList(deviceID, selector: kAudioDevicePropertyStreams, scope: kAudioObjectPropertyScopeInput), !streams.isEmpty {
-                return inputVoiceDetected(on: deviceID, reader: reader)
+            guard let streams = reader.objectList(
+                deviceID,
+                selector: kAudioDevicePropertyStreams,
+                scope: kAudioObjectPropertyScopeInput
+            ), !streams.isEmpty else { continue }
+            switch inputVoiceDetected(on: deviceID, reader: reader) {
+            case .some(true): return true
+            case .some(false): anyVADCapable = true
+            case .none: continue
             }
         }
-        return nil
+        return anyVADCapable ? false : nil
     }
 
     private nonisolated static func bundleIdentifier(for processObjectID: AudioObjectID, reader: AudioPropertyReading) -> String? {
