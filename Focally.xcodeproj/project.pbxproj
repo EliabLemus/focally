@@ -104,6 +104,7 @@
 		8865D6127309077D66FEEF6E /* PresenceCoordinatorTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = AAA4827B88BFD89DE59D72D3 /* PresenceCoordinatorTests.swift */; };
 		8AB7CC0209BD984A9E47CA97 /* SlackStatusService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 80C9694734B30E08D0813C8A /* SlackStatusService.swift */; };
 		8CD18238F903C570D48FDD99 /* CalendarSyncDefaultTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = EE81A1130E07A81DA2ECB59C /* CalendarSyncDefaultTests.swift */; };
+		8E404B08AE749952C5264854 /* SlackWorkspaceStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 139E91BFF4C33A342D731B86 /* SlackWorkspaceStore.swift */; };
 		8F78AC672E80865A93223480 /* KeychainHelper.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4974D6DCBBEF4EDAD90D1BC8 /* KeychainHelper.swift */; };
 		91403EE941CCFB17EA5AD082 /* TimerPage.swift in Sources */ = {isa = PBXBuildFile; fileRef = 191E59EB17B55941B8BE4DFC /* TimerPage.swift */; };
 		91620130CF7F160A52EED66A /* MonthlyMetricsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB59D3124E36D64872ABE213 /* MonthlyMetricsView.swift */; };
@@ -196,6 +197,7 @@
 		11B301A9C51825B582FF1BC7 /* DNDReliabilityService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DNDReliabilityService.swift; sourceTree = "<group>"; };
 		11CF66CA2C1C34A303919F6C /* TaskItem.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TaskItem.swift; sourceTree = "<group>"; };
 		126D47EF69130589A232D146 /* FocallyTypography.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FocallyTypography.swift; sourceTree = "<group>"; };
+		139E91BFF4C33A342D731B86 /* SlackWorkspaceStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SlackWorkspaceStore.swift; sourceTree = "<group>"; };
 		1409BAE5B5CDE7CA90D858B5 /* FocusSessionRecord.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FocusSessionRecord.swift; sourceTree = "<group>"; };
 		1825FA0D4F141DB46F655310 /* Cocoa.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Cocoa.framework; path = System/Library/Frameworks/Cocoa.framework; sourceTree = SDKROOT; };
 		1894B41DF72CDB2742449EF9 /* FocallyUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FocallyUITests.swift; sourceTree = "<group>"; };
@@ -675,6 +677,7 @@
 				EEB75DCF9992D75A2B42F39E /* SlackError.swift */,
 				0179E6DB0D32C6C38E33CE35 /* SlackService.swift */,
 				80C9694734B30E08D0813C8A /* SlackStatusService.swift */,
+				139E91BFF4C33A342D731B86 /* SlackWorkspaceStore.swift */,
 				E6D891CCE8D1B47F36A376EF /* SoundPlayerService.swift */,
 				249C02C4F8C59C96914B64F3 /* StatusTitleAssigner.swift */,
 				1AB67596EFC513A1B9DA3036 /* TaskReminderScheduler.swift */,
@@ -925,6 +928,7 @@
 				369032EC91487B00A51D824B /* SlackError.swift in Sources */,
 				84AC2BAA9F2CCA1495A302B5 /* SlackService.swift in Sources */,
 				8AB7CC0209BD984A9E47CA97 /* SlackStatusService.swift in Sources */,
+				8E404B08AE749952C5264854 /* SlackWorkspaceStore.swift in Sources */,
 				1546EA3A0E314D00A7465E21 /* SoundPlayerService.swift in Sources */,
 				9BED537420F05DA734F06B44 /* StartPomodoroSheet.swift in Sources */,
 				6D6B8DEF53BD170BEB9A5632 /* StatusTitleAssigner.swift in Sources */,

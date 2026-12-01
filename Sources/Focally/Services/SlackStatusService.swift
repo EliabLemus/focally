@@ -11,6 +11,9 @@ final class SlackStatusService {
         let httpStatus: Int
         let ok: Bool
         let slackError: String?
+        /// multi-workspace-slack: nombre del equipo que reporta auth.test
+        /// (`team`) — autocompleta el nombre del workspace.
+        let teamName: String?
     }
 
     private let client: SlackAPIClient
@@ -97,7 +100,8 @@ final class SlackStatusService {
                 completion(.success(TokenValidationOutcome(
                     httpStatus: 200,
                     ok: ok,
-                    slackError: ok ? nil : json["error"] as? String ?? "Unknown error"
+                    slackError: ok ? nil : json["error"] as? String ?? "Unknown error",
+                    teamName: json["team"] as? String
                 )))
             }
         }
