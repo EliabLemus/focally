@@ -5,6 +5,11 @@ All notable changes to Focally will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0).
 
+## [0.14.7] - 2026-12-01
+
+### Fixed
+- Slack status is now always cleared after a call ends: the status-restore path no longer aborts silently when the pre-call status snapshot is missing or the profile fetch fails — it falls back to clearing the call status, logs every exit path, and emits `slack.clear:requested` / `slack.clear:failed` diagnostics.
+
 ## [0.14.6] - 2026-12-01
 
 ### Fixed
