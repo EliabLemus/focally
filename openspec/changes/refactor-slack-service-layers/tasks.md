@@ -1,11 +1,13 @@
 # Tasks: refactor-slack-service-layers
 
-Orden de ejecución: cada tarea deja la suite verde (`xcodebuild test -scheme Focally -destination 'platform=macOS'`, baseline 82 tests).
+**Estado: SHIPPED (v0.13.0, 2026-11-06) y archivado (2026-12-01, rama `docs/spec-closure`).** El dios-objeto de 3,371 líneas quedó en 1,039 con las capas extraídas; sin cambios visibles para el usuario.
 
-- [ ] 1. Crear `SlackEmojiCatalog.swift` moviendo tablas estáticas (~L991-3310), `EmojiValidator` y fuzzy search desde `SlackService.swift`, sin tocar red. Verificación: suite verde + `grep -c "" SlackService.swift` baja ~2,500 líneas; cero cambios en llamadores.
-- [ ] 2. Crear `SlackError` tipado (rateLimited(retryAfter:), authInvalid, network(underlying:), decoding, unknown) con tests unitarios de categorización puros. Verificación: tests nuevos verdes.
-- [ ] 3. Crear `SlackAPIClient.swift` con `performRequest` async inyectando `URLSession`; mover `performSlackRequest` (SlackService.swift:782) y generalizar el gate de `emojiRefreshBlockedUntil` (:450-500) a bloqueo por método con `Retry-After`. Verificación: `SlackAPIClientTests` con URLProtocol mock cubre 429+Retry-After→reintento único, invalid_auth, timeout.
-- [ ] 4. Migrar `setStatus` (:227), `clearStatus` (:322), `testConnection` (:372), `validateToken` (:638) a través de `SlackAPIClient` con puentes `withCheckedContinuation` para conservar firmas callback. Verificación: suite verde; consumers (PresenceCoordinator:92, FocusIntegrationService) sin cambios.
-- [ ] 5. Crear `SlackStatusService.swift` con estado de conexión y exponer `SlackService` como fachada observable. Verificación: suite verde + smoke manual: cambio de estado de Slack visible en Settings → Integrations.
-- [ ] 6. `KeychainHelper` find→update→else add, devolver `OSStatus`, log con `os.log`. Verificación: test que guarda dos veces y verifica update (mock o ítem real de test); fallo simulado visible en unified logging.
-- [ ] 7. Verificación e2e única reutilizable: con token real de pruebas, cambiar el estado en Focally y confirmar en Slack; luego simular rate limit (si es posible) o verificar logs de gate. Verificación: script ad-hoc `hermes-verify` + confirmación del usuario en Slack.
+Orden de ejecución original: cada tarea deja la suite verde (`xcodebuild test -scheme Focally -destination 'platform=macOS'`, baseline 82 tests).
+
+- [x] 1. (v0.13.0) `SlackEmojiCatalog.swift` (2,390 líneas: tablas estáticas, `EmojiValidator`, fuzzy search) extraído de `SlackService.swift`; `SlackService.swift` bajó de ~3,371 a 1,039 líneas; cero cambios en llamadores.
+- [x] 2. (v0.13.0) `SlackError.swift` tipado — rateLimited(retryAfter:), authInvalid, network(underlying:), decoding, unknown — con clasificación pura y tests.
+- [x] 3. (v0.13.0) `SlackAPIClient.swift` con `performAsync` (URLSession inyectable), gate por método `blockedUntilByMethod` + `recordRateLimit` honrando `Retry-After` en TODAS las rutas — `SlackAPIClient.swift:67-101, 139-163`. Tests: `SlackAPIClientTests` (429+Retry-After→reintento único, invalid_auth, timeout).
+- [x] 4. (v0.13.0) `setStatus`/`clearStatus`/`testConnection`/`validateToken` migrados vía `SlackStatusService.postForm` (gateway callback, exactamente un completion) — `SlackStatusService.swift:30-104`; consumers (PresenceCoordinator, FocusIntegrationService) sin cambios de firma.
+- [x] 5. (v0.13.0) `SlackStatusService.swift` con estado de conexión; `SlackService` queda como fachada `@Observable` (visible en Settings → Integrations).
+- [x] 6. (v0.13.0) `KeychainHelper` find→update→else add devolviendo `OSStatus`, con logging `os.log` — `KeychainHelper.swift`.
+- [x] 7. (validado por uso real) E2E: el owner usa la integración diaria desde v0.13.0 (status por modo/llamada seteado y restaurado); el E2E del 2026-12-01 (v0.14.5–0.14.7) ejercitó `users.profile.set`/`get`/clear de extremo a extremo con `slack.clear:requested` observable. El gate 429 está cubierto por `SlackAPIClientTests` (URLProtocol mock); no se simuló un 429 real contra la API.
