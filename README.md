@@ -16,7 +16,19 @@ One menu bar app that orchestrates **Do Not Disturb, Slack status, and call pres
 
 **Install:** `brew install --cask focally`
 
+<img src="docs/screenshots/timer.png" alt="Focally timer in a focus session" width="720">
+
 </div>
+
+---
+
+## A look inside
+
+| Timer | Focus Modes |
+|---|---|
+| ![Timer session](docs/screenshots/timer.png) | ![Focus modes](docs/screenshots/focus-modes.png) |
+| **Settings** | **Focus Types** |
+| ![Settings](docs/screenshots/settings.png) | ![Focus types](docs/screenshots/focus-types.png) |
 
 ---
 
