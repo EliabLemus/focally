@@ -137,6 +137,9 @@ final class MediaDeviceCallDetector: CaptureSignaling {
     private let now: () -> Date
     private let schedule: (TimeInterval, @escaping @MainActor () -> Void) -> Void
     private let cancel: (UUID) -> Void
+    /// In-app diagnostics: the sentinel-expiry code is recorded for the Calls
+    /// settings history (`.shared` in production; tests inject their own store).
+    private let diagnostics: CallPresenceDiagnostics
 
     /// Canonical push transition: fired exactly once when a corroborated call
     /// starts (first capturing client). Consumed by the PresenceCoordinator
@@ -173,7 +176,8 @@ final class MediaDeviceCallDetector: CaptureSignaling {
         schedule: @escaping (TimeInterval, @escaping @MainActor () -> Void) -> Void = { delay, action in
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) { action() }
         },
-        cancel: @escaping (UUID) -> Void = { _ in }
+        cancel: @escaping (UUID) -> Void = { _ in },
+        diagnostics: CallPresenceDiagnostics = .shared
     ) {
         self.deviceListener = deviceListener
         self.attributor = attributor
@@ -184,6 +188,7 @@ final class MediaDeviceCallDetector: CaptureSignaling {
         self.now = now
         self.schedule = schedule
         self.cancel = cancel
+        self.diagnostics = diagnostics
     }
 
     func start() {
@@ -349,6 +354,7 @@ final class MediaDeviceCallDetector: CaptureSignaling {
             if let since = sentinelQuietSince {
                 if nowDate.timeIntervalSince(since) >= Self.sentinelQuietInterval {
                     logger.callPresenceEvent(.sentinelExpired)
+                    diagnostics.record(.sentinelExpired)
                     return []
                 }
             } else {

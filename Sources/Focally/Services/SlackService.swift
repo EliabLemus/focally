@@ -430,13 +430,28 @@ class SlackService {
     /// coordinator's sink). nil in production.
     var callPresenceEventSink: ((CallPresenceEvent) -> Void)?
 
+    /// In-app diagnostics: every event from this emitter (the end-of-call
+    /// clear codes) is also recorded for the Calls settings history. nil in
+    /// production → resolved to `.shared` on main at emit time; tests inject
+    /// their own store. (Optional so the nonisolated init needs no
+    /// MainActor-isolated default argument.)
+    private let diagnostics: CallPresenceDiagnostics?
+
     /// slack-clear-fallback: emits a diagnostic code into the CallDetection
-    /// os_log stream (unredacted static literals) + the test sink. os_log is
-    /// thread-safe; the sink hops to main so test assertions are deterministic.
+    /// os_log stream (unredacted static literals) + the in-app diagnostics
+    /// store + the test sink. os_log is thread-safe; the store and the sink
+    /// hop to main so test assertions are deterministic (store first, then
+    /// sink — same per-event order as the coordinator's emit).
     private func emitCallPresenceEvent(_ event: CallPresenceEvent) {
         Logger.callDetection.callPresenceEvent(event)
         let sink = callPresenceEventSink
-        DispatchQueue.main.async { sink?(event) }
+        let injectedDiagnostics = diagnostics
+        DispatchQueue.main.async {
+            MainActor.assumeIsolated {
+                (injectedDiagnostics ?? CallPresenceDiagnostics.shared).record(event)
+            }
+            sink?(event)
+        }
     }
 
     private func clearStatus(attempt: Int, targets: [WorkspaceEngine]?) {
@@ -860,6 +875,7 @@ class SlackService {
     private init() {
         self.enabledDefaults = .standard
         self.requestPerformer = nil
+        self.diagnostics = nil
         self.makeClient = { SlackAPIClient(now: Date.init) }
         self.emojiUsageRecorder = { statusEmoji in
             // Registrar uso del emoji (async para evitar conflicto con @MainActor)
@@ -906,10 +922,12 @@ class SlackService {
         clearStatusRetryDelay: @escaping (TimeInterval) async -> Void = { seconds in
             try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
         },
-        workspaceStore: SlackWorkspaceStore? = nil
+        workspaceStore: SlackWorkspaceStore? = nil,
+        diagnostics: CallPresenceDiagnostics? = nil
     ) {
         self.enabledDefaults = enabledDefaults
         self.requestPerformer = requestPerformer
+        self.diagnostics = diagnostics
         self.makeClient = { SlackAPIClient(transport: requestPerformer, now: now) }
         self.emojiUsageRecorder = emojiUsageRecorder
         self.now = now

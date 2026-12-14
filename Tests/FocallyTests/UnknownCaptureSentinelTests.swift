@@ -226,7 +226,8 @@ final class UnknownCaptureSentinelTests {
     private func makeDetector(
         bundleIDs: [String],
         scheduler: ManualScheduler,
-        probe: @escaping () -> Bool?
+        probe: @escaping () -> Bool?,
+        diagnostics: CallPresenceDiagnostics? = nil
     ) -> (MediaDeviceCallDetector, SentinelAttributor) {
         let attributor = SentinelAttributor()
         attributor.bundleIDs = bundleIDs
@@ -238,7 +239,8 @@ final class UnknownCaptureSentinelTests {
             voiceActivityProbe: probe,
             now: { scheduler.clock.current },
             schedule: { scheduler.schedule($0, $1) },
-            cancel: { _ in }
+            cancel: { _ in },
+            diagnostics: diagnostics ?? CallPresenceDiagnostics()
         )
         return (detector, attributor)
     }
@@ -278,6 +280,27 @@ final class UnknownCaptureSentinelTests {
 
         #expect(ended == 1)
         #expect(!detector.isCallActive)
+    }
+
+    @Test("sentinel expiry is recorded in the in-app diagnostics store")
+    func sentinelExpiryIsRecordedInTheInAppStore() {
+        let scheduler = ManualScheduler()
+        let diagnostics = CallPresenceDiagnostics()
+        let (detector, _) = makeDetector(
+            bundleIDs: [SystemCallProcessAttributor.unknownCaptureSentinel],
+            scheduler: scheduler,
+            probe: { false }, // silent input, level sampling available
+            diagnostics: diagnostics)
+        startSentinelCall(detector, scheduler)
+
+        for _ in 0..<5 { heartbeatTick(detector, scheduler) } // quiet window elapses
+        scheduler.advance(MediaDeviceCallDetector.endGraceInterval)
+
+        // The belt re-evaluates during the end grace, so the code can be
+        // emitted twice per expiry (same as the pre-existing OSLog lines).
+        // The wiring contract: at least one record, and nothing else recorded.
+        #expect(!diagnostics.recentCodes.isEmpty)
+        #expect(diagnostics.recentCodes.allSatisfy { $0 == .sentinelExpired })
     }
 
     @Test("sentinel does not expire while input level is active")
