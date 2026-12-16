@@ -5,6 +5,14 @@ All notable changes to Focally will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0).
 
+## [0.15.1] - 2026-12-16
+
+### Fixed
+- 🔁 **Slack status restore actually restores now**: the status saved before a call/meeting was never captured through the coordinator's protocol seam (empty default method) — after ending a call, Focally could clear your status instead of restoring it. Captures and writes now flow through one serialized pipeline with per-workspace ownership.
+- 🙌 **Your manual Slack status is respected**: if you change your status during a call or meeting, Focally no longer wipes it when the presence ends — it leaves it untouched on every connected workspace.
+- 🌙 **DND ownership is only released after macOS confirms**: the ownership marker survived deactivation verification (orphaned DND repair), quitting mid-call no longer turns off a Focus the user started, and DND services are wired before a restored focus session can use the legacy path.
+- Race-hardened status pipeline: late captures, re-applies during writes, consecutive presences (A/B), manual-focus takeovers, multi-workspace partial successes and repair clears are all serialized — stale operations are dropped by construction instead of by ad-hoc flags.
+
 ## [0.15.0] - 2026-12-01
 
 ### Added
