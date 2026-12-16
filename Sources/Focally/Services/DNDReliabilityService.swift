@@ -88,6 +88,11 @@ final class DNDReliabilityService {
     /// while this is set so the failed release is never orphaned.
     private(set) var hasPendingDeactivationRelease = false
     private var isRetryingDeactivation = false
+    /// fix-dnd-ownership-lifecycle: fired when a Focally-owned release is
+    /// completed by EXTERNAL verification — the coordinator mirrors its
+    /// `ownsSystemDND` flag from this notification instead of clearing the
+    /// flag up front.
+    var onOwnedSystemDNDReleased: (() -> Void)?
     /// 4.2: who owns the system DND right now. `.external` DND (user's manual
     /// Focus at call start) is never released by Focally; a retained
     /// `.ownedByFocally` (orphan of a failed release) is reused, not duplicated.
@@ -104,6 +109,10 @@ final class DNDReliabilityService {
     static let ownedSystemDNDDefaultsKey = "FocallyOwnedSystemDND"
 
     private(set) var systemDNDOwnership: SystemDNDOwnership = .none
+    /// fix-dnd-ownership-lifecycle: registered-ownership query — the
+    /// terminate path skips the synchronous deactivation when the active
+    /// DND is external (registered as the user's).
+    var isSystemDNDOwnedByFocally: Bool { systemDNDOwnership == .ownedByFocally }
     /// 4.3: injectable blocking sleep for the terminate-path cleanup.
     private let cleanupPollSleep: (TimeInterval) -> Void
     /// 4.1: injectable backoff sleep between release retries.
@@ -217,6 +226,9 @@ final class DNDReliabilityService {
         if systemDNDOwnership == .ownedByFocally {
             systemDNDOwnership = .none
             ownershipDefaults.set(false, forKey: Self.ownedSystemDNDDefaultsKey)
+            // fix-dnd-ownership-lifecycle: notify the coordinator mirror —
+            // this is the ONLY place an owned release completes.
+            onOwnedSystemDNDReleased?()
         }
     }
 
@@ -239,10 +251,11 @@ final class DNDReliabilityService {
 
     /// Releases ownership only when Focally owns it AND the deactivation was
     /// externally verified (no pending release). External DND is untouched.
+    /// fix-dnd-ownership-lifecycle: the clearing itself lives in
+    /// `finishDeactivationRelease`, shared with the verified release paths.
     func releaseOwnedSystemDNDAfterVerifiedDeactivation() {
         guard systemDNDOwnership == .ownedByFocally, !hasPendingDeactivationRelease else { return }
-        systemDNDOwnership = .none
-        ownershipDefaults.set(false, forKey: Self.ownedSystemDNDDefaultsKey)
+        finishDeactivationRelease()
     }
 
     // MARK: slack-presence-sync 6.4 — launch-time orphan reconcile
@@ -339,6 +352,13 @@ final class DNDReliabilityService {
         if focusActive == targetActive {
             // Layer 2 confirmed — no escalation needed.
             record(.verificationConfirmed(targetActive: targetActive))
+            if targetActive == false {
+                // fix-dnd-ownership-lifecycle: a confirmed deactivation IS the
+                // external confirmation — clear the owned marker and the
+                // persisted registry now. The coordinator mirrors via
+                // onOwnedSystemDNDReleased; nothing clears them up front.
+                finishDeactivationRelease()
+            }
             return
         }
         guard !didEscalateCurrentTransition else {

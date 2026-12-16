@@ -93,13 +93,17 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         SoundPlayerService.shared.syncFromSettingsStore(settingsStore)
-        timerService.restoreSessionIfNeeded()
-        workspaceLifecycleCoordinator.start()
-
+        // fix-dnd-ownership-lifecycle: wire the DND services BEFORE restoring
+        // the session — a restored session whose mode needs DND would
+        // otherwise take DNDService's "no reliability service" legacy
+        // CFPreferences branch instead of the shortcut-first route.
         // TASK-057: media-device call detection wiring.
         dndService.reliabilityService = dndReliabilityService
         // 4.2: the coordinator's DND ownership ledger is the reliability service.
         presenceCoordinator.dndOwnershipLedger = dndReliabilityService
+        timerService.restoreSessionIfNeeded()
+        workspaceLifecycleCoordinator.start()
+
         // slack-presence-sync 6.4: a crash during a call can leave Focally-owned
         // DND on; the persisted marker distinguishes it from the user's manual
         // Focus. A restored focus session may own the DND, so it is skipped.

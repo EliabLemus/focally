@@ -21,6 +21,12 @@ private final class OverrideRecordingSlackService: PresenceSlackServicing {
 
     func savedStatusEmoji() -> String { ":saved:" }
 
+    /// fix-presence-slack-state-loss: the protocol default is gone — answer
+    /// the capture synchronously so the chained first write still runs.
+    func saveCurrentStatus(completion: ((SlackStatusSnapshot?) -> Void)?) {
+        completion?(nil)
+    }
+
     func setStatus(text: String, expirationTimestamp: Int, taskEmoji: String?, fallbackEmoji: String?) {
         statuses.append(Status(text: text, expiration: expirationTimestamp, emoji: taskEmoji, fallbackEmoji: fallbackEmoji))
     }
