@@ -787,11 +787,14 @@ final class DNDReliabilityTests {
         #expect(repairLaunch.systemDNDOwnership == .none)
     }
 
-    @Test func activationDuringRetryBackoffResetsRetryGateForFutureReleases() async {
-        // Delta scenario "Activación durante un reintento en backoff": a new
-        // presence activating DND cancels the pending retry; the cancelled
-        // task resets `isRetryingDeactivation` on EVERY exit, so a LATER
-        // failed release can schedule its own retries again.
+    @Test func secondReleaseWhileRetryTaskStillSuspendedSchedulesItsOwnRetries() async {
+        // round-2 R6 (adversarial order): release #1's retry task is
+        // cancelled but STILL suspended in its backoff when release #2
+        // arrives — BEFORE the first task ever exits. The epoch (replacing
+        // the boolean+defer gate) lets release #2 schedule its OWN retries
+        // immediately; the suspended task, once released, is superseded and
+        // harmless. Focus can never stay on because a second release was
+        // discarded.
         let verifier = FakeFocusVerifier()
         verifier.isFocusActive = true // the release never verifies off
         let escalator = FakeShortcutEscalator() // shortcut succeeds
@@ -806,23 +809,36 @@ final class DNDReliabilityTests {
             ownershipDefaults: makeLaunchDefaults(markerSet: false)
         )
 
-        // Release #1 fails to verify → retries enter backoff.
+        // Release #1 fails to verify → its retry task T1 parks in backoff.
         service.deactivationRequested()
         let inBackoff = await waitUntil { gate.isWaiting }
         #expect(inBackoff)
 
-        // A new presence activates DND → cancels the pending retry task.
+        // A new presence activates DND → cancels T1, which stays SUSPENDED
+        // (the gate has not released it).
         service.activationRequested()
-        // The cancelled task exits (its defer must reset the retry gate).
-        gate.releaseAll()
-        _ = await waitUntil { false } // drain ticks so the cancelled task exits
 
-        // Release #2 fails again → retries MUST be schedulable normally.
-        // (With the old code `isRetryingDeactivation` stayed stuck true and
-        // this second backoff never started.)
+        // ADVERSARIAL ORDER: release #2 happens while T1 is still suspended.
         service.deactivationRequested()
-        let retriedAgain = await waitUntil { gate.isWaiting }
-        #expect(retriedAgain)
+        // T1 (superseded, suspended) + T2 (release #2's OWN retries) are
+        // both parked — release #2 did NOT wait for T1 to exit. (With the
+        // old boolean gate this second backoff never started and nothing
+        // reprogrammed it: Focus stayed on.)
+        let bothParked = await waitUntil { gate.waitingCount == 2 }
+        #expect(bothParked)
+
+        // The gate releases everything: T1 wakes superseded and exits; T2
+        // runs release #2's retries — attempt #1 is recorded.
+        gate.releaseAll()
+        let ranOwnRetries = await waitUntil {
+            service.eventHistory.contains(.deactivationRetryScheduled(attempt: 1, delaySeconds: 5))
+        }
+        #expect(ranOwnRetries)
+
+        // Cleanup: let T2's remaining attempts run (verification never
+        // passes; the loop exhausts and retains ownership, as specified).
+        gate.releaseAll()
+        _ = await waitUntil { false } // drain ticks
     }
 }
 
@@ -837,6 +853,15 @@ private final class RetryDelayGate {
         lock.lock()
         defer { lock.unlock() }
         return !continuations.isEmpty
+    }
+
+    /// round-2 R6: number of tasks parked on the gate — the adversarial
+    /// test asserts a superseded (suspended) task AND the second release's
+    /// own retry task are parked simultaneously.
+    var waitingCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return continuations.count
     }
 
     func wait() async {
