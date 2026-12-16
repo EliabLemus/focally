@@ -63,3 +63,23 @@ Veredicto: R1a PASS. R1b/R2/R3 P1 de código. R4/R6 solo gaps de test.
 
 ## R6 (test-only) · Test de época no verifica unicidad ni estado terminal
 - Añadir: exactamente un intento 1 programado tras liberar ambas tareas; esperar estado terminal de T2 (siguiente backoff aparcado) antes de terminar el test.
+
+---
+
+# Ronda 4 — re-review de e6fd01c (2026-12-16)
+
+Veredicto: R4 PASS, R6 PASS (P3 cobertura). R1b/R2/R3 siguen P1 — clases de carrera distintas tras cada parche. Diagnóstico estructural: el pipeline de estado de Slack está parcheado con tokens/generaciones ad-hoc; cada parche abre una ventana nueva. Se requiere REESTRUCTURA, no ronda 5 de parches.
+
+## R1b (P1) · Reposo tras SET directo de foco manual no restaura
+- Foco manual escribe directo dejando `didWriteStatusForPresence=false`; con `didOverrideStatusForPresence=true`, `applyIdle()` omite la restauración → usuario pierde "Lunch" aunque la captura llegó. PresenceCoordinator.swift:803,762. Test: extender winnerChangeToManualFocus con regreso a reposo.
+
+## R2 (P1) · Restauración mezcla perfil de A con token de B; pump de racha vencida
+- a) A confirmada, B escribe texto distinto, reposo antes del callback de B → restauración captura perfil de A + token de B; GET devuelve B → "cambio manual" → "Lunch" sin restaurar. Test actual usa el mismo payload para A y B (no distingue). SlackService.swift:739,811.
+- b) Callback de racha vencida ejecuta `pumpPendingStatusWrite()` → puede enviar SET de la racha vieja antes del GET de la nueva y contaminar su snapshot original. PresenceCoordinator.swift:467.
+
+## R3 (P1) · Carrera durante el reintento del borrado
+- Ambos GET de A fallan → primer clearStatus falla → B escribe durante la espera → segundo clearStatus se envía sin revalidar el token y borra B. Orden inverso: SET de B (fallido) ya cambia el token → restauración pendiente de A se descarta aunque Slack aún muestre A. SlackService.swift:525,392,822 · tests:1124.
+
+## R6 (P3, test-only) · Repetir conteo de intentos-1 al final del test.
+
+## DECISIÓN (owner-agent): reestructurar el pipeline — serializar TODA mutación de estado de Slack (captura/write/restore/clear) en una cola única en SlackService donde cada operación lleva (streakId, snapshot) y las de rachas vencidas se descartan AL DESCOLAR; restore/clear también encolados. Preferir eliminación de complejidad (una cola) sobre más tokens. Tras esta ronda: release. Si no cae verde, release igual con estos hallazgos como known issues.
