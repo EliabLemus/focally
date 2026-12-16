@@ -527,9 +527,9 @@ final class DNDReliabilityTests {
         return defaults
     }
 
-    @Test func launchReconcileClearsOwnedOrphanDND() async {
+    @Test func launchReconcileRepairsOwnedOrphanDND() async {
         let verifier = FakeFocusVerifier()
-        verifier.isFocusActive = true // orphaned Focus still on
+        verifier.isFocusActive = true // orphaned Focus still on (never verifies off here)
         let defaults = makeLaunchDefaults(markerSet: true)
         let escalator = FakeShortcutEscalator()
         let service = DNDReliabilityService(
@@ -546,7 +546,11 @@ final class DNDReliabilityTests {
 
         #expect(reconciled)
         #expect(service.eventHistory.contains(.launchOrphanReconciled))
-        #expect(!defaults.bool(forKey: DNDReliabilityService.ownedSystemDNDDefaultsKey)) // consumed
+        // fix review finding 5: the marker is NOT consumed up front — the
+        // deactivation was only REQUESTED. It persists until the repair's
+        // external verification completes (which this test's verifier never
+        // reports, so it stays set).
+        #expect(defaults.bool(forKey: DNDReliabilityService.ownedSystemDNDDefaultsKey)) // retained
         // The standard deactivation path ran (shortcut tier: one invocation).
         let ran = await waitUntil { !escalator.invocations.isEmpty }
         #expect(ran)
@@ -571,7 +575,10 @@ final class DNDReliabilityTests {
         #expect(!reconciled) // a restored session may legitimately own the DND
         #expect(!service.eventHistory.contains(.launchOrphanReconciled))
         #expect(escalator.invocations.isEmpty)
-        #expect(!defaults.bool(forKey: DNDReliabilityService.ownedSystemDNDDefaultsKey)) // marker still consumed
+        // fix review finding 5: `hasActiveRestoredSession` is consulted
+        // BEFORE any defaults write — the marker survives untouched (the
+        // restored session's release path owns it now).
+        #expect(defaults.bool(forKey: DNDReliabilityService.ownedSystemDNDDefaultsKey)) // marker kept
     }
 
     @Test func launchReconcileNeverTouchesTheUsersManualFocus() async {
@@ -717,5 +724,134 @@ final class DNDReliabilityTests {
         let shortcutFirst = await waitUntil { !escalator.invocations.isEmpty }
         #expect(shortcutFirst) // the shortcut-first route was exercised
         #expect(dndService.isDNDActive)
+    }
+
+    // MARK: fix review findings 5-6 — delta scenarios (reconcile & retries)
+
+    @Test func launchReconcileConsultsSessionBeforeWritingAndMarkerSurvivesRepair() async {
+        // Delta scenario "Reconciliación de arranque consulta la sesión antes
+        // de escribir": (1) hasActiveRestoredSession is consulted BEFORE any
+        // defaults write, (2) without a restored session the marker persists
+        // until the orphan repair's verification completes — a second crash
+        // mid-repair leaves the marker for the next launch.
+        let verifier = FakeFocusVerifier()
+        verifier.isFocusActive = true // the orphaned Focus is still on
+        let defaults = makeLaunchDefaults(markerSet: true)
+
+        // (1) Launch WITH a restored session: the marker is never written.
+        let sessionLaunch = DNDReliabilityService(
+            core: FakeDNDCore(),
+            verifier: verifier,
+            escalator: FakeShortcutEscalator(),
+            verificationDelay: { await Task.yield() },
+            isShortcutsFirstOS: { true },
+            ownershipDefaults: defaults
+        )
+        let skipped = sessionLaunch.reconcileOwnedSystemDNDAtLaunch(hasActiveRestoredSession: true)
+        #expect(!skipped) // the restored session may own the DND
+        #expect(defaults.bool(forKey: DNDReliabilityService.ownedSystemDNDDefaultsKey)) // untouched
+
+        // (2) Launch WITHOUT a session: the orphan repair starts and the
+        // marker deliberately persists through it.
+        let gate = RetryDelayGate()
+        let repairLaunch = DNDReliabilityService(
+            core: FakeDNDCore(),
+            verifier: verifier,
+            escalator: FakeShortcutEscalator(),
+            verificationDelay: { await Task.yield() },
+            isShortcutsFirstOS: { true },
+            retryDelay: { _ in await gate.wait() }, // repair parked in backoff
+            ownershipDefaults: defaults
+        )
+        var releaseNotifications = 0
+        repairLaunch.onOwnedSystemDNDReleased = { releaseNotifications += 1 }
+
+        let reconciled = repairLaunch.reconcileOwnedSystemDNDAtLaunch(hasActiveRestoredSession: false)
+        #expect(reconciled)
+        #expect(repairLaunch.eventHistory.contains(.launchOrphanReconciled))
+        #expect(defaults.bool(forKey: DNDReliabilityService.ownedSystemDNDDefaultsKey)) // not deleted up front
+
+        // A second crash DURING the repair (retry parked in backoff) still
+        // finds the marker for the next launch.
+        let inBackoff = await waitUntil { gate.isWaiting }
+        #expect(inBackoff)
+        #expect(defaults.bool(forKey: DNDReliabilityService.ownedSystemDNDDefaultsKey))
+
+        // The external truth settles: only the VERIFIED completion clears
+        // the marker and notifies the coordinator mirror.
+        verifier.isFocusActive = false
+        gate.releaseAll()
+        let cleared = await waitUntil { !defaults.bool(forKey: DNDReliabilityService.ownedSystemDNDDefaultsKey) }
+        #expect(cleared)
+        #expect(releaseNotifications == 1)
+        #expect(repairLaunch.systemDNDOwnership == .none)
+    }
+
+    @Test func activationDuringRetryBackoffResetsRetryGateForFutureReleases() async {
+        // Delta scenario "Activación durante un reintento en backoff": a new
+        // presence activating DND cancels the pending retry; the cancelled
+        // task resets `isRetryingDeactivation` on EVERY exit, so a LATER
+        // failed release can schedule its own retries again.
+        let verifier = FakeFocusVerifier()
+        verifier.isFocusActive = true // the release never verifies off
+        let escalator = FakeShortcutEscalator() // shortcut succeeds
+        let gate = RetryDelayGate()
+        let service = DNDReliabilityService(
+            core: FakeDNDCore(),
+            verifier: verifier,
+            escalator: escalator,
+            verificationDelay: { await Task.yield() },
+            isShortcutsFirstOS: { true },
+            retryDelay: { _ in await gate.wait() },
+            ownershipDefaults: makeLaunchDefaults(markerSet: false)
+        )
+
+        // Release #1 fails to verify → retries enter backoff.
+        service.deactivationRequested()
+        let inBackoff = await waitUntil { gate.isWaiting }
+        #expect(inBackoff)
+
+        // A new presence activates DND → cancels the pending retry task.
+        service.activationRequested()
+        // The cancelled task exits (its defer must reset the retry gate).
+        gate.releaseAll()
+        _ = await waitUntil { false } // drain ticks so the cancelled task exits
+
+        // Release #2 fails again → retries MUST be schedulable normally.
+        // (With the old code `isRetryingDeactivation` stayed stuck true and
+        // this second backoff never started.)
+        service.deactivationRequested()
+        let retriedAgain = await waitUntil { gate.isWaiting }
+        #expect(retriedAgain)
+    }
+}
+
+/// fix review finding 6 tests: controllable backoff. The retry task parks on
+/// `wait()` until the test releases it; cancellation is observed at the task's
+/// `Task.isCancelled` checkpoint right after the release (deterministic).
+private final class RetryDelayGate {
+    private let lock = NSLock()
+    private var continuations: [CheckedContinuation<Void, Never>] = []
+
+    var isWaiting: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return !continuations.isEmpty
+    }
+
+    func wait() async {
+        await withCheckedContinuation { continuation in
+            lock.lock()
+            continuations.append(continuation)
+            lock.unlock()
+        }
+    }
+
+    func releaseAll() {
+        lock.lock()
+        let pending = continuations
+        continuations = []
+        lock.unlock()
+        for continuation in pending { continuation.resume() }
     }
 }

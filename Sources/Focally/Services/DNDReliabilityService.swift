@@ -192,6 +192,12 @@ final class DNDReliabilityService {
         pendingVerificationTask?.cancel()
         pendingVerificationTask = Task { @MainActor [weak self] in
             guard let self else { return }
+            // fix review finding 6: EVERY exit of this task — including the
+            // cancellation checkpoints below — resets the retry gate. A
+            // cancelled retry that returned without resetting left
+            // `isRetryingDeactivation` stuck true, blocking every future
+            // release's retries (Focus could stay on forever).
+            defer { self.isRetryingDeactivation = false }
             for (index, delay) in Self.deactivationRetryDelaysSeconds.enumerated() {
                 await self.retryDelay(delay) // tests: fake sleep advances fake clock
                 guard !Task.isCancelled else { return }
@@ -213,7 +219,6 @@ final class DNDReliabilityService {
                 }
                 self.record(.escalationFailed(targetActive: false, detail: "retry verification mismatch"))
             }
-            self.isRetryingDeactivation = false
             // Ownership stays retained: the release remains pending for a later
             // call/launch to reconcile (spec: never leave an owned DND orphaned
             // silently).
@@ -268,12 +273,29 @@ final class DNDReliabilityService {
     /// restored, the standard deactivation path (verification + 4.1 retries)
     /// releases it. A restored focus session may legitimately own the DND, so
     /// it is deliberately left alone.
+    /// fix review finding 5: `hasActiveRestoredSession` is consulted BEFORE
+    /// any defaults write (a restored session leaves the marker untouched),
+    /// and an orphaned marker is NOT deleted up front — it survives until the
+    /// repair's external verification completes (a second crash mid-repair
+    /// still finds the marker on the next launch).
     @discardableResult
     func reconcileOwnedSystemDNDAtLaunch(hasActiveRestoredSession: Bool) -> Bool {
+        // Consulted before ANY defaults write — a restored session may
+        // legitimately own the DND; the marker is left for its release path.
+        guard !hasActiveRestoredSession else { return false }
         let marker = ownershipDefaults.bool(forKey: Self.ownedSystemDNDDefaultsKey)
-        ownershipDefaults.set(false, forKey: Self.ownedSystemDNDDefaultsKey)
-        guard marker, !hasActiveRestoredSession, verifier.isAnyFocusActive() else { return false }
+        guard marker else { return false }
+        guard verifier.isAnyFocusActive() else {
+            // Stale marker (Focus already off): nothing to repair — consume.
+            ownershipDefaults.set(false, forKey: Self.ownedSystemDNDDefaultsKey)
+            return false
+        }
         record(.launchOrphanReconciled)
+        // The persisted marker says this Focus is Focally-owned: adopt the
+        // in-memory ownership so the repair's verified completion
+        // (finishDeactivationRelease) clears BOTH the memory state and the
+        // persisted marker — until then the marker deliberately persists.
+        systemDNDOwnership = .ownedByFocally
         deactivationRequested()
         return true
     }

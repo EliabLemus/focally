@@ -372,22 +372,261 @@ final class SlackStatusRestoreTests {
         #expect(heldProfileGets.count == 2) // a new capture for the new presence
         let setsBeforeEnd = transport.profileSetCalls().count
         coordinator.calendarMeetingUpdated(nil) // presence ends while the fetch is still held
-        // Idle without a snapshot → the clear fallback fires. (Inlined — the
-        // shared helper reads the class-level transport, shadowed here.)
-        let clearedAsFallback = await waitUntil { [transport] in
-            guard let last = transport.profileSetCalls().last else { return false }
-            return transport.profilePayload(of: last)["status_text"] == ""
-        }
-        #expect(clearedAsFallback)
+        await waitUntil { false } // drain ticks
+
+        // fix review finding 1: idle with a pending capture — no snapshot was
+        // captured and no overwrite happened, so applyIdle performs NO write
+        // (neither the restore's clear fallback nor a direct clearStatus).
+        #expect(transport.profileSetCalls().count == setsBeforeEnd)
+        #expect(transport.profilePayload(of: transport.profileSetCalls().last!)["status_text"] == "Planning")
 
         heldProfileGets[1](Self.profileGetPayloadData, Self.okResponse, nil) // stale completion lands
         await waitUntil { false } // drain ticks
 
         // The stale write is discarded: the only NEW writes are the first
         // presence's write and the idle clear — "Standup" never lands.
-        #expect(transport.profileSetCalls().count == setsBeforeEnd + 1)
-        #expect(transport.profilePayload(of: transport.profileSetCalls().last!)["status_text"] == "")
+        #expect(transport.profileSetCalls().count == setsBeforeEnd)
         #expect(!transport.profileSetCalls().contains { transport.profilePayload(of: $0)["status_text"] == "Standup" })
+    }
+
+    // MARK: fix review findings 1-4 — delta scenarios (capture races)
+
+    @Test func callEndWhileFirstCapturePendingLeavesUserStatusIntact() async {
+        // Delta scenario "Llamada termina mientras la primera captura sigue
+        // pendiente": (1) applyIdle() does NOT clearStatus() (no snapshot
+        // captured, no overwrite done), (2) the late capture response is
+        // discarded, (3) the user's manual "Almuerzo" stays intact.
+        let heldTransport = HeldGetTransport()
+        let service = SlackService(
+            tokenForTesting: "xoxp-test",
+            enabled: true,
+            enabledDefaults: defaults,
+            requestPerformer: { heldTransport.perform($0, completion: $1) }
+        )
+        let coordinator = DefaultPresenceCoordinator(
+            slackService: service,
+            dndService: SlackRestoreDNDStub(),
+            callSettingsProvider: {
+                CallDetectionSettings(
+                    callStatusEnabled: true,
+                    callStatusMessage: "In a call",
+                    enableDNDDuringCalls: false,
+                    pauseFocusDuringCalls: false,
+                    uncorroboratedBrowserCapture: .call
+                )
+            }
+        )
+        let zoom = CallClient(bundlePrefix: "us.zoom.xos", displayName: "Zoom", emoji: ":zoom:")
+
+        // A call starts with the user's manual "Almuerzo" live; the capture
+        // (users.profile.get) is issued and HELD — it has not responded.
+        coordinator.callStarted(zoom)
+        #expect(heldTransport.held.count == 1)
+
+        // The call ends while the capture is still pending.
+        coordinator.callEnded()
+        await waitUntil { false } // drain ticks
+
+        // (1) applyIdle() performed NO clear — no snapshot, no overwrite.
+        #expect(heldTransport.slack.profileSetCalls().isEmpty)
+
+        // (2) The late capture responds — discarded, nothing is written.
+        heldTransport.release(0, profile: [
+            "status_text": "Almuerzo", "status_emoji": ":hamburger:", "status_expiration": 1_700_000_000
+        ])
+        await waitUntil { false } // drain ticks
+
+        // (3) "Almuerzo" is intact: no profile write ever landed.
+        #expect(heldTransport.slack.profileSetCalls().isEmpty)
+    }
+
+    @Test func reapplyDuringFirstCaptureDoesNotPauseSyncAndChainsFirstWrite() async {
+        // Delta scenario "Reaplicación durante la primera captura": (1) no
+        // manual override is declared comparing against the empty baseline,
+        // (2) the FIRST write happens after the original capture responds,
+        // (3) the re-apply callback checks generation and discards the write
+        // when the presence already ended.
+        let heldTransport = HeldGetTransport()
+        let service = SlackService(
+            tokenForTesting: "xoxp-test",
+            enabled: true,
+            enabledDefaults: defaults,
+            requestPerformer: { heldTransport.perform($0, completion: $1) }
+        )
+        let coordinator = DefaultPresenceCoordinator(
+            slackService: service,
+            dndService: SlackRestoreDNDStub()
+        )
+        coordinator.calendarSettingsUpdated(SlackCalendarSettings(
+            showCalendarInSlack: true, titleDisplay: .showFullTitle,
+            useEventEmojisForStatus: false, activateDNDForVideoCalls: false
+        ))
+        let setsAfterSettingsUpdate = heldTransport.slack.profileSetCalls().count
+        coordinator.calendarMeetingUpdated(makeMeeting(title: "Planning"))
+        #expect(heldTransport.held.count == 1) // the first capture is pending
+
+        // (1) reapplyActivePresence() while the capture is pending: no
+        // confirmation query against the empty baseline, no write.
+        coordinator.reapplyActivePresence()
+        #expect(heldTransport.held.count == 1)
+        #expect(heldTransport.slack.profileSetCalls().count == setsAfterSettingsUpdate)
+
+        // (2) The first write lands only after the ORIGINAL capture responds.
+        heldTransport.release(0, profile: [
+            "status_text": "Almuerzo", "status_emoji": ":hamburger:", "status_expiration": 1_700_000_000
+        ])
+        let wrote = await waitUntil { heldTransport.slack.profileSetCalls().count > setsAfterSettingsUpdate }
+        #expect(wrote)
+        let planningPayload = heldTransport.slack.profilePayload(of: heldTransport.slack.profileSetCalls().last!)
+        #expect(planningPayload["status_text"] == "Planning")
+
+        // A second re-apply (the write is real now) issues the confirmation
+        // query, which is held.
+        coordinator.reapplyActivePresence()
+        #expect(heldTransport.held.count == 2)
+
+        // (3) The presence ends while the confirmation query is in flight
+        // (the restore path's fetch is held too, as GET #3). Releasing the
+        // confirmation with a LIVE match must NOT re-write "Planning".
+        coordinator.calendarMeetingUpdated(nil)
+        #expect(heldTransport.held.count == 3) // the restore fetch
+        heldTransport.release(1, profile: planningPayload)
+        await waitUntil { false } // drain ticks
+        let planningWrites = heldTransport.slack.profileSetCalls().filter {
+            heldTransport.slack.profilePayload(of: $0)["status_text"] == "Planning"
+        }
+        #expect(planningWrites.count == 1) // the stale re-apply write was discarded
+
+        // The restore then puts the user's "Almuerzo" back.
+        heldTransport.release(2, profile: planningPayload)
+        let restored = await waitUntil {
+            guard let last = heldTransport.slack.profileSetCalls().last else { return false }
+            return heldTransport.slack.profilePayload(of: last)["status_text"] == "Almuerzo"
+        }
+        #expect(restored)
+    }
+
+    @Test func lateCaptureOfEndedPresenceDoesNotOverwriteNewPresenceSnapshot() async {
+        // Delta scenario "Capturas de dos presencias consecutivas responden
+        // en orden invertido": A's late response must NOT overwrite the
+        // snapshots saved by B; ending B restores B's snapshot, not A's.
+        let heldTransport = HeldGetTransport()
+        let service = SlackService(
+            tokenForTesting: "xoxp-test",
+            enabled: true,
+            enabledDefaults: defaults,
+            requestPerformer: { heldTransport.perform($0, completion: $1) }
+        )
+        let coordinator = DefaultPresenceCoordinator(
+            slackService: service,
+            dndService: SlackRestoreDNDStub()
+        )
+        coordinator.calendarSettingsUpdated(SlackCalendarSettings(
+            showCalendarInSlack: true, titleDisplay: .showFullTitle,
+            useEventEmojisForStatus: false, activateDNDForVideoCalls: false
+        ))
+        let setsAfterSettingsUpdate = heldTransport.slack.profileSetCalls().count
+
+        // Presence A starts; its capture (GET #1) is issued and held.
+        coordinator.calendarMeetingUpdated(makeMeeting(id: "a", title: "Planning"))
+        #expect(heldTransport.held.count == 1)
+
+        // A ends before its capture lands → nothing written.
+        coordinator.calendarMeetingUpdated(nil)
+
+        // Presence B starts; its capture (GET #2) is also held.
+        coordinator.calendarMeetingUpdated(makeMeeting(id: "b", title: "Standup"))
+        #expect(heldTransport.held.count == 2)
+
+        // B's capture responds FIRST (the profile still holds the user's
+        // pre-B status — no write ever landed): B's snapshot is saved and
+        // B's write lands.
+        heldTransport.release(1, profile: [
+            "status_text": "UserStatusB", "status_emoji": ":b:", "status_expiration": 1_700_000_001
+        ])
+        let wrote = await waitUntil { heldTransport.slack.profileSetCalls().count > setsAfterSettingsUpdate }
+        #expect(wrote)
+        let standupPayload = heldTransport.slack.profilePayload(of: heldTransport.slack.profileSetCalls().last!)
+        #expect(standupPayload["status_text"] == "Standup")
+
+        // A's capture responds LATE (inverted order) — the generation check
+        // runs BEFORE storing, so B's snapshots survive untouched.
+        heldTransport.release(0, profile: [
+            "status_text": "UserStatusA", "status_emoji": ":a:", "status_expiration": 1_700_000_000
+        ])
+        await waitUntil { false } // drain ticks
+
+        // B ends → the live profile holds B's write → the restore fetch (GET #3).
+        coordinator.calendarMeetingUpdated(nil)
+        #expect(heldTransport.held.count == 3)
+        heldTransport.release(2, profile: standupPayload)
+
+        // B's snapshot is restored — NOT A's.
+        let restored = await waitUntil {
+            guard let last = heldTransport.slack.profileSetCalls().last else { return false }
+            return heldTransport.slack.profilePayload(of: last)["status_text"] == "UserStatusB"
+        }
+        #expect(restored)
+        #expect(!heldTransport.slack.profileSetCalls().contains {
+            heldTransport.slack.profilePayload(of: $0)["status_text"] == "UserStatusA"
+        })
+    }
+
+    @Test func calendarEndWithManualOverrideKeepsUserStatusIntact() async {
+        // Delta scenario "Reunión de calendario termina con override manual
+        // detectado": calendarMeetingUpdated(nil) must NOT reset the pause
+        // indicator before applyIdle() runs — clearStatus() must not execute;
+        // the user's manual status stays intact.
+        let service = makeService()
+        let coordinator = DefaultPresenceCoordinator(
+            slackService: service,
+            dndService: SlackRestoreDNDStub()
+        )
+        // The user's manual status before the meeting.
+        transport.setCurrentProfile(["ok": true, "profile": [
+            "status_text": "Almuerzo", "status_emoji": ":hamburger:", "status_expiration": 1_700_000_000
+        ]])
+        coordinator.calendarSettingsUpdated(SlackCalendarSettings(
+            showCalendarInSlack: true, titleDisplay: .showFullTitle,
+            useEventEmojisForStatus: false, activateDNDForVideoCalls: false
+        ))
+        let setsAfterSettingsUpdate = transport.profileSetCalls().count
+        coordinator.calendarMeetingUpdated(makeMeeting(title: "Planning"))
+        // The capture and the first write complete (pass-through transport).
+        let wrote = await waitUntil { transport.profileSetCalls().count > setsAfterSettingsUpdate }
+        #expect(wrote)
+        #expect(transport.profilePayload(of: transport.profileSetCalls().last!)["status_text"] == "Planning")
+        // The live profile now holds Focally's write.
+        transport.setCurrentProfile([
+            "ok": true, "profile": transport.profilePayload(of: transport.profileSetCalls().last!)
+        ])
+
+        // The user manually changes the status mid-meeting; a re-apply
+        // detects the mismatch and pauses the sync.
+        transport.setCurrentProfile(["ok": true, "profile": [
+            "status_text": "Vacaciones", "status_emoji": ":palm_tree:", "status_expiration": 0
+        ]])
+        let getsBeforeReapply = transport.profileGetCalls().count
+        coordinator.reapplyActivePresence()
+        let confirmed = await waitUntil { transport.profileGetCalls().count > getsBeforeReapply }
+        #expect(confirmed)
+        await waitUntil { false } // drain: the mismatch → the pause lands
+
+        // From here on (manual override detected) Slack must never be
+        // written again — not on meeting end, not at all. The pre-write
+        // clear during the first overwrite (capture → clear → set, snapshot
+        // already saved) predates the override and is out of scope.
+        let setsAfterOverride = transport.profileSetCalls().count
+
+        // The meeting ends: the pause indicator survives INTO applyIdle —
+        // no clear, no restore, the manual status stays.
+        let setsBeforeEnd = transport.profileSetCalls().count
+        coordinator.calendarMeetingUpdated(nil)
+        await waitUntil { false }
+        #expect(transport.profileSetCalls().count == setsBeforeEnd)
+        #expect(!transport.profileSetCalls().dropFirst(setsAfterOverride).contains {
+            transport.profilePayload(of: $0)["status_text"] == "" // clearStatus never ran
+        })
     }
 
     // MARK: helpers
@@ -452,6 +691,39 @@ extension SlackService {
                 continuation.resume()
             }
         }
+    }
+}
+
+/// fix review findings 1-3 tests: transport whose `users.profile.get`
+/// completions are HELD until the test releases them — deterministic capture
+/// races (pending captures, late responses, inverted response order).
+/// users.profile.set and every other path pass through to the real fake
+/// transport.
+private final class HeldGetTransport {
+    let slack = FakeSlackTransport()
+    private(set) var held: [(Data?, URLResponse?, Error?) -> Void] = []
+
+    func perform(_ request: URLRequest, completion: @escaping (Data?, URLResponse?, Error?) -> Void) {
+        if (request.url?.path ?? "").contains("users.profile.get") {
+            held.append(completion)
+        } else {
+            slack.perform(request, completion: completion)
+        }
+    }
+
+    /// Releases the n-th held users.profile.get with an `ok: true` response
+    /// carrying the given profile.
+    func release(_ index: Int, profile: [String: Any]) {
+        var json: [String: Any] = ["ok": true]
+        json["profile"] = profile
+        let data = (try? JSONSerialization.data(withJSONObject: json)) ?? Data()
+        let response = HTTPURLResponse(
+            url: URL(string: "https://slack.com/api/users.profile.get")!,
+            statusCode: 200,
+            httpVersion: "HTTP/1.1",
+            headerFields: nil
+        )!
+        held[index](data, response, nil)
     }
 }
 

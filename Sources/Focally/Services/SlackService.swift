@@ -565,9 +565,24 @@ class SlackService {
     /// it — de TODOS los workspaces (fan-out).
     /// fix-presence-slack-state-loss: no `= nil` default — the signature must
     /// match the `PresenceSlackServicing` requirement exactly.
+    /// fix review finding 3: capture generation — a new capture invalidates
+    /// every older in-flight one; a late response is checked BEFORE storing so
+    /// it can never overwrite the snapshots a newer presence saved.
+    private var statusCaptureGeneration = 0
+
     func saveCurrentStatus(completion: ((SlackStatusSnapshot?) -> Void)?) {
+        statusCaptureGeneration += 1
+        let generation = statusCaptureGeneration
         fetchCurrentProfiles { [weak self] fetched in
             guard let self else {
+                completion?(nil)
+                return
+            }
+            guard self.statusCaptureGeneration == generation else {
+                // fix review finding 3: this capture belongs to a presence
+                // that a newer capture already replaced — discard the whole
+                // response (snapshots AND the completion's write).
+                self.logger.info("Discarding stale Slack status capture: a newer capture already responded")
                 completion?(nil)
                 return
             }
@@ -752,13 +767,16 @@ class SlackService {
     }
 
     /// 6.2: checks the live profile against the status Focally last set — en
-    /// TODOS los workspaces (AND). A fetch failure conservatively reports
-    /// "still live" (no false pause).
+    /// TODOS los workspaces (AND).
+    /// fix review finding 2: a failed fetch (current == nil) is NOT evidence
+    /// that Focally's status is still live — reporting live on nil would let
+    /// a re-apply write over an unknown (possibly user-manual) profile.
     func confirmFocallyStatusStillLive(completion: @escaping (Bool) -> Void) {
         fetchCurrentProfiles { [weak self] fetched in
             guard let self else { completion(false); return }
             let live = fetched.allSatisfy { engine, current in
-                current == nil || current == self.focallySetStatusByWorkspace[engine.metadata.id]
+                guard let current else { return false }
+                return current == self.focallySetStatusByWorkspace[engine.metadata.id]
             }
             completion(live)
         }
