@@ -39,3 +39,27 @@ Veredicto: 5 PASS, 5 sub-casos P1 residuales. Estático, solo lectura.
 
 ## R6 · Gate de reintentos DND
 - El defer libera isRetryingDeactivation cuando SALE la tarea cancelada; si sigue suspendida y una segunda liberación falla antes, el guard descarta sus reintentos y nadie los reprograma → Focus puede quedar encendido. Requerido: reemplazar boolean+defer por contador de época/generación; la segunda liberación programa reintentos propios. Test debe forzar el orden adverso (segunda liberación ANTES de que salga la primera tarea).
+
+---
+
+# Ronda 3 — re-review de 5e2b07a (2026-12-16)
+
+Veredicto: R1a PASS. R1b/R2/R3 P1 de código. R4/R6 solo gaps de test.
+
+## R1b · Cambio de ganadora con captura inicial pendiente
+- Cambio de ganadora solo incrementa contador, deja `pendingStatusWrite` intacto; foco manual escribe directo. GET de A responde tras entrar foco manual → escribe `Planning` encima del foco (misma racha). Además el test de confirmación obsoleta devuelve el snapshot viejo, descartaría por mismatch sin comprobar generación. PresenceCoordinator.swift:392,636,753 · SlackStatusRestoreTests.swift:383,735-743.
+- Requerido: el callback de captura verifica generación/identidad de ganadora al ejecutarse; la escritura encolada se cancela si la ganadora cambió (incl. foco manual). Test: GET de A respondiendo DESPUÉS del cambio de ganadora a foco manual — no debe escribir.
+
+## R2 · SET encolado
+- Primer callback marca `didWriteStatusForPresence=true` antes de validar su racha y lanza el segundo SET; B sustituye A con SET pendiente → restauración con referencia A puede fijar B; SET fallido también llama done(). PresenceCoordinator.swift:364,421-428,673 · SlackStatusRestoreTests.swift:802-809,1082.
+- Requerido: done()/didWrite solo tras SET exitoso Y racha vigente; restauración siempre usa referencia de la ÚLTIMA escritura confirmada, no de A.
+
+## R3 · Ambigüedad de perfil idéntico + fallback
+- Si A y B escriben el mismo status, los controles de igualdad pasan y A restaura encima de B. Y si ambos GET de A fallan tras escribir B, el fallback borra B sin validar referencia. SlackService.swift:747,755-763,780.
+- Requerido: referencia de restauración ligada a la racha/escritura específica (no solo igualdad de perfil); fallback clear solo si la referencia vigente sigue siendo la de A.
+
+## R4 (test-only) · Test no cubre la rama llamada→reunión con pausa heredada
+- Comportamiento actual (sync pausada hasta reposo) es seguro; añadir test que aserte ausencia de GET/SET en esa rama.
+
+## R6 (test-only) · Test de época no verifica unicidad ni estado terminal
+- Añadir: exactamente un intento 1 programado tras liberar ambas tareas; esperar estado terminal de T2 (siguiente backoff aparcado) antes de terminar el test.
