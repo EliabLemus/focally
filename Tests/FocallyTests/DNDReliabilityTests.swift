@@ -834,11 +834,35 @@ final class DNDReliabilityTests {
             service.eventHistory.contains(.deactivationRetryScheduled(attempt: 1, delaySeconds: 5))
         }
         #expect(ranOwnRetries)
+        // round-3 R6: EXACTLY one attempt-1 — the superseded T1 records
+        // nothing when it wakes; two would mean a discarded release's
+        // retries were double-scheduled.
+        let attemptOneCount = service.eventHistory.filter { event in
+            if case .deactivationRetryScheduled(attempt: 1, _) = event { return true }
+            return false
+        }.count
+        #expect(attemptOneCount == 1)
 
-        // Cleanup: let T2's remaining attempts run (verification never
+        // round-3 R6: wait for T2's terminal state — parked in its NEXT
+        // backoff (T1 has exited; only T2 holds the gate). The attempt-2
+        // event is recorded only when T2 WAKES from that backoff, so the
+        // event wait follows the release, integrated with the park wait.
+        let parkedNextBackoff = await waitUntil { gate.waitingCount == 1 }
+        #expect(parkedNextBackoff)
+        gate.releaseAll()
+        let attemptTwoRan = await waitUntil {
+            service.eventHistory.contains(.deactivationRetryScheduled(attempt: 2, delaySeconds: 10))
+        }
+        #expect(attemptTwoRan)
+
+        // Cleanup: exhaust T2's remaining attempts (verification never
         // passes; the loop exhausts and retains ownership, as specified).
         gate.releaseAll()
-        _ = await waitUntil { false } // drain ticks
+        _ = await waitUntil {
+            service.eventHistory.contains(.deactivationRetryScheduled(attempt: 3, delaySeconds: 20))
+        }
+        gate.releaseAll()
+        _ = await waitUntil { false } // drain ticks — T2 exits the loop
     }
 }
 
