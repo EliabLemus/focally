@@ -29,3 +29,17 @@ En `applicationDidFinishLaunching`, `dndService.reliabilityService` y `presenceC
 #### Scenario: Arranque con sesión vigente y DND habilitado
 - **WHEN** la app arranca con una sesión de foco restaurada cuyo modo exige DND
 - **THEN** (1) la activación usa la ruta shortcut-first de macOS 14+ (no la rama legacy), (2) la reconciliación de huérfanos corre después y respeta la marca de propiedad previa
+
+### Requirement: La reconciliación y los reintentos de DND SHALL no destruir la marca ni bloquearse a sí mismos (hallazgos 5-6 del review Codex 2026-12-16)
+
+#### Scenario: Reconciliación de arranque consulta la sesión antes de escribir
+- **WHEN** la app arranca y la reconciliación de DND huérfano corre con una marca persistida presente
+- **THEN** (1) se consulta `hasActiveRestoredSession` ANTES de escribir el flag de defaults, (2) sin sesión restaurada, la marca persiste hasta que la reparación del huérfano completa su verificación (una segunda caída durante la reparación deja marca para el siguiente arranque)
+
+#### Scenario: Activación durante un reintento en backoff
+- **WHEN** hay una liberación en backoff y una nueva presencia activa DND
+- **THEN** (1) la activación cancela el reintento pendiente, (2) `isRetryingDeactivation` se resetea en TODAS las salidas de la tarea cancelada, (3) una liberación posterior fallida puede programar reintentos normalmente
+
+#### Scenario: Arranque con Focus externo ya activo (P2, hallazgo 7)
+- **WHEN** el usuario tenía Focus del sistema activo antes de abrir Focally y `DNDService.isDNDActive` aún reporta false
+- **THEN** este recorrido preexistente queda registrado como limitación conocida (no se repara en este change); la primera llamada NO debe apagar ese Focus al salir si el verificador externo lo reporta activo
