@@ -83,3 +83,15 @@ Veredicto: R4 PASS, R6 PASS (P3 cobertura). R1b/R2/R3 siguen P1 — clases de ca
 ## R6 (P3, test-only) · Repetir conteo de intentos-1 al final del test.
 
 ## DECISIÓN (owner-agent): reestructurar el pipeline — serializar TODA mutación de estado de Slack (captura/write/restore/clear) en una cola única en SlackService donde cada operación lleva (streakId, snapshot) y las de rachas vencidas se descartan AL DESCOLAR; restore/clear también encolados. Preferir eliminación de complejidad (una cola) sobre más tokens. Tras esta ronda: release. Si no cae verde, release igual con estos hallazgos como known issues.
+
+---
+
+# Ronda 5 — review de 360e51e (2026-12-16)
+
+Veredicto: R1b/R2a/R3-core PASS. 4 P1 nuevos concretos + 1 P3. ÚLTIMA ronda — tras esta, release.
+
+1. **P1 · Continuación de setStatus sin reanudar:** B reemplaza a A mientras A espera captura/confirmación → callback de A descartado sin invocar (perfiles distintos); con perfiles idénticos A consume la petición de B → runSlackTest queda en .working indefinidamente. SlackService.swift:380,856 · FocusIntegrationService.swift:165. Fix: toda continuación registrada DEBE invocarse exactamente una vez (al descartar el op, invocar su callback con el resultado del descarte; keyed por identidad de op, no igualdad de contenido).
+2. **P1 · Fallback clear descartado por racha nueva:** A restaurando, ambos GET fallan, clear de A encolado; B inicia antes de descolar → validación lo descarta aunque A siga siendo la última dueña confirmada → B captura "En llamada" como original. SlackService.swift:705,1113 · test:1268. Fix: el clear de reparación valida contra writeOwnerStreak (última dueña confirmada), no contra la racha actual.
+3. **P1 · Éxito parcial multi-workspace borra estado del otro workspace:** X falla (captura+SET), Y tiene éxito → writeOwnerStreak global; reposo encola clear para X sin confirmación allí → borra estado del usuario en X. SlackService.swift:913,1051. Fix: ownership POR WORKSPACE (writeOwnerStreakByWorkspace); clear solo donde hubo confirmación.
+4. **P1 · Ganadora sin SET deja vigente la escritura anterior:** foco manual con captura pendiente gana una llamada con callStatusEnabled=false → llamada no modifica desiredStatusWrite → GET regresa, foco sigue siendo racha+deseo → publica su estado tras perder. PresenceCoordinator.swift:477 · SlackService.swift:805. Fix: cambio de ganadora invalida desiredStatusWrite aunque la nueva no escriba (retireDesired en el cambio, no solo en setStatus).
+5. **P3 · Ruta residual:** saveCurrentStatus/.capture solo en tests; producción duplica captura en runApplyOp. Consolidar si trivial, o dejar documentado.
