@@ -139,19 +139,12 @@ final class CallPresenceDiagnosticsTests {
     }
 }
 
-// MARK: - Minimal fakes (protocol-extension defaults cover the rest;
-// saveCurrentStatus has no default since fix-presence-slack-state-loss)
+// MARK: - Minimal fakes (protocol-extension defaults cover the rest)
 
 @MainActor
 private final class StubSlackService: PresenceSlackServicing {
     var isEnabled = false
     func savedStatusEmoji() -> String { "" }
-
-    /// fix-presence-slack-state-loss: the protocol default is gone — answer
-    /// the capture synchronously so the chained first write still runs.
-    func saveCurrentStatus(completion: ((SlackStatusSnapshot?) -> Void)?) {
-        completion?(nil)
-    }
 
     func setStatus(text: String, expirationTimestamp: Int, taskEmoji: String?, fallbackEmoji: String?) {}
     func clearStatus() {}
