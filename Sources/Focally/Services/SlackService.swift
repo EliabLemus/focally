@@ -379,6 +379,18 @@ class SlackService {
             statusEmoji: statusEmoji,
             statusExpiration: effectiveExpiration
         )
+        // round-3 R2/R3: mint the write's identity token AT ISSUE. The SET is
+        // on the wire from this moment; recording the token only in the
+        // fan-out completion left a window where a restore starting in
+        // between captured the PREVIOUS write's token and discarded itself
+        // against the very write it should have seen (R2: the restore's
+        // reference follows the LAST CONFIRMED write — a landed-but-not-yet-
+        // recorded SET counts as confirmed).
+        statusWriteGeneration += 1
+        let issuedGeneration = statusWriteGeneration
+        for engine in engines {
+            statusWriteGenerationByWorkspace[engine.metadata.id] = issuedGeneration
+        }
 
         fanOut(
             engines: engines,
@@ -399,7 +411,8 @@ class SlackService {
                     self.focallySetStatus = snapshot
                 }
                 for outcome in outcomes where outcome.isSuccess {
-                    self.focallySetStatusByWorkspace[outcome.engine.metadata.id] = snapshot
+                    // round-3 R3: record the reference with its ISSUED token.
+                    self.recordConfirmedFocallyWrite(snapshot, workspaceId: outcome.engine.metadata.id, generation: issuedGeneration)
                 }
                 self.logger.info("Slack status set successfully: \(statusEmoji) \(effectiveText)")
                 completion?(.success(()))
@@ -498,7 +511,8 @@ class SlackService {
                 // restore is allowed from here.
                 let clearedSnapshot = SlackStatusSnapshot(statusText: "", statusEmoji: "", statusExpiration: nil)
                 for outcome in outcomes {
-                    self.focallySetStatusByWorkspace[outcome.engine.metadata.id] = clearedSnapshot
+                    // round-3 R3: record the reference AND its identity token.
+                    self.recordConfirmedFocallyWrite(clearedSnapshot, workspaceId: outcome.engine.metadata.id)
                 }
                 if primaryOutcome?.isSuccess == true {
                     self.focallySetStatus = clearedSnapshot
@@ -515,7 +529,8 @@ class SlackService {
                 // may still be pinned on that workspace's profile.
                 let clearedSnapshot = SlackStatusSnapshot(statusText: "", statusEmoji: "", statusExpiration: nil)
                 for outcome in outcomes where outcome.isSuccess {
-                    self.focallySetStatusByWorkspace[outcome.engine.metadata.id] = clearedSnapshot
+                    // round-3 R3: record the reference AND its identity token.
+                    self.recordConfirmedFocallyWrite(clearedSnapshot, workspaceId: outcome.engine.metadata.id)
                 }
                 if primaryOutcome?.isSuccess == true {
                     self.focallySetStatus = clearedSnapshot
@@ -560,6 +575,30 @@ class SlackService {
     /// Snapshots por workspace (multi-workspace-slack): la clave es el id.
     private var savedSnapshotsByWorkspace: [String: SlackStatusSnapshot] = [:]
     private var focallySetStatusByWorkspace: [String: SlackStatusSnapshot] = [:]
+    /// round-3 R3: identity token of the write that last landed per
+    /// workspace. Profile equality cannot distinguish "A and B wrote the
+    /// same status" — the token can. Every CONFIRMED Focally write records
+    /// a fresh token; a restore captures the token at its start and
+    /// discards itself (and its fallback clear) when the live token is no
+    /// longer the one it captured — a newer confirmed write owns the
+    /// profile, whatever its content.
+    private var statusWriteGeneration = 0
+    private var statusWriteGenerationByWorkspace: [String: Int] = [:]
+
+    /// round-3 R3: a Focally write just confirmed on this workspace — the
+    /// snapshot becomes the live reference AND gets its identity token: the
+    /// token MINTED AT ISSUE when there is one (setStatus — closed the
+    /// landed-but-unrecorded window), or a fresh one here (clear/restore
+    /// writes).
+    private func recordConfirmedFocallyWrite(_ snapshot: SlackStatusSnapshot, workspaceId: String, generation: Int? = nil) {
+        if let generation {
+            statusWriteGenerationByWorkspace[workspaceId] = generation
+        } else {
+            statusWriteGeneration += 1
+            statusWriteGenerationByWorkspace[workspaceId] = statusWriteGeneration
+        }
+        focallySetStatusByWorkspace[workspaceId] = snapshot
+    }
 
     /// 6.1: fetch and remember the current status before Focally overwrites
     /// it — de TODOS los workspaces (fan-out).
@@ -682,6 +721,10 @@ class SlackService {
     /// updates the live `focallySetStatusByWorkspace`; comparing the fetched
     /// profile against the CAPTURED reference makes the stale restore
     /// mismatch (and keep the newer status) instead of overwriting it.
+    /// round-3 R3: the expected reference is ALSO bound to the identity
+    /// token of the specific write that produced it (not just profile
+    /// equality) — A and B writing the SAME status must still be told
+    /// apart, so a stale restore can never clobber the newer write.
     private func restoreWorkspace(
         _ engine: WorkspaceEngine,
         retriedFetch: Bool = false,
@@ -694,6 +737,8 @@ class SlackService {
             return
         }
         let expectedReference = focallySetStatusByWorkspace[engine.metadata.id]
+        // round-3 R3: the identity token of the write this restore acts on.
+        let expectedWriteGeneration = statusWriteGenerationByWorkspace[engine.metadata.id]
         fetchCurrentProfile(engine: engine) { [weak self] current in
             DispatchQueue.main.async {
                 guard let self else { completion(.unavailable); return }
@@ -701,6 +746,7 @@ class SlackService {
                     engine,
                     saved: saved,
                     expectedReference: expectedReference,
+                    expectedWriteGeneration: expectedWriteGeneration,
                     current: current,
                     retriedFetch: retriedFetch,
                     completion: completion
@@ -716,6 +762,7 @@ class SlackService {
         _ engine: WorkspaceEngine,
         saved: SlackStatusSnapshot,
         expectedReference: SlackStatusSnapshot?,
+        expectedWriteGeneration: Int?,
         current: SlackStatusSnapshot?,
         retriedFetch: Bool,
         completion: @escaping (SlackStatusRestoreOutcome) -> Void
@@ -731,6 +778,7 @@ class SlackService {
                             engine,
                             saved: saved,
                             expectedReference: expectedReference,
+                            expectedWriteGeneration: expectedWriteGeneration,
                             current: current,
                             retriedFetch: true,
                             completion: completion
@@ -741,6 +789,14 @@ class SlackService {
             return
         }
         if current == nil {
+            // round-3 R3: the fallback clear runs ONLY while the live write
+            // reference is still the one this restore captured — a newer
+            // confirmed write owns the profile and must survive.
+            guard statusWriteGenerationByWorkspace[engine.metadata.id] == expectedWriteGeneration else {
+                logger.info("Slack status restore: profile fetch failed twice but a newer Focally write owns the profile (workspace \(engine.metadata.name)); keeping it")
+                completion(.keptManualStatus)
+                return
+            }
             // Second fetch failure: the live status is almost certainly still
             // Focally's call status — leaving it pinned is the worse failure.
             logger.error("Slack status restore: profile fetch failed twice (workspace \(engine.metadata.name)); falling back to clearStatus")
@@ -757,10 +813,13 @@ class SlackService {
             completion(.keptManualStatus)
             return
         }
-        // round-2 R3: re-check the LIVE reference right before writing — a
-        // newer Focally write landing between the fetch and this write must
-        // not be clobbered by the stale restore either.
-        guard focallySetStatusByWorkspace[engine.metadata.id] == expectedReference else {
+        // round-2 R3 + round-3 R3: re-check the write IDENTITY right before
+        // writing — a newer confirmed Focally write landing since this
+        // restore started must not be clobbered by the stale restore, EVEN
+        // when its profile content is IDENTICAL to the reference (the
+        // equality checks above cannot tell the two writes apart; the
+        // generation token can).
+        guard statusWriteGenerationByWorkspace[engine.metadata.id] == expectedWriteGeneration else {
             logger.info("Slack status restore discarded: a newer Focally write took over the profile (workspace \(engine.metadata.name))")
             completion(.keptManualStatus)
             return
@@ -782,6 +841,14 @@ class SlackService {
                 guard let self else { completion(.unavailable); return }
                 switch result {
                 case .failure(let error):
+                    // round-3 R3: the fallback clear runs ONLY while the live
+                    // write reference is still this restore's — a newer
+                    // confirmed write (racing this one) must survive.
+                    guard self.statusWriteGenerationByWorkspace[engine.metadata.id] == expectedWriteGeneration else {
+                        self.logger.info("Slack status restore write failed but a newer Focally write owns the profile (workspace \(engine.metadata.name)); keeping it")
+                        completion(.keptManualStatus)
+                        return
+                    }
                     // The live profile was just verified to hold Focally's
                     // call status; the restore write failed — clear rather
                     // than leave "In a call" pinned (clearStatus retries).
@@ -800,7 +867,9 @@ class SlackService {
                         self.lastStatusText = saved.statusText.isEmpty ? nil : saved.statusText
                         self.focallySetStatus = saved
                     }
-                    self.focallySetStatusByWorkspace[engine.metadata.id] = saved
+                    // round-3 R3: the restored snapshot is now the live
+                    // reference, with a fresh identity token.
+                    self.recordConfirmedFocallyWrite(saved, workspaceId: engine.metadata.id)
                     self.logger.info("Slack status restored: \(saved.statusEmoji) \(saved.statusText)")
                     completion(.restored)
                 }

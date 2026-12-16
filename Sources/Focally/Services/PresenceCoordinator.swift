@@ -322,7 +322,18 @@ final class DefaultPresenceCoordinator: PresenceCoordinating {
     /// is busy (capture pending or the first SET in flight). A presence that
     /// takes over mid-pipeline replaces the queued write; the pump runs the
     /// newest one when the pipeline frees.
-    private var pendingStatusWrite: (((@escaping () -> Void) -> Void))?
+    /// round-3 R1b: a winner change CANCELS the outgoing presence's queued
+    /// write (see applyWinningPresence) — manual focus writes directly and
+    /// never queues its own, so the slot can only ever hold a write whose
+    /// enqueuing presence still holds the winner slot. The pump running the
+    /// CURRENT slot is the winner-identity check AT EXECUTION TIME.
+    private var pendingStatusWrite: (((@escaping (Bool) -> Void) -> Void))?
+    /// round-3 R2: true while the streak's pipeline actually has work in
+    /// flight (the capture fetch or a SET). Those two completions are the
+    /// queue's only pump triggers — a write queued once both fired and
+    /// settled WITHOUT a confirmation (the first SET failed) must pump
+    /// itself or it would wait forever.
+    private var streakStatusPipelineBusy = false
     private func bumpSlackStatusTransitionGeneration() {
         slackStatusTransitionGeneration += 1
     }
@@ -333,6 +344,7 @@ final class DefaultPresenceCoordinator: PresenceCoordinating {
         didWriteStatusForPresence = false
         slackStatusSyncPausedForPresence = false
         pendingStatusWrite = nil
+        streakStatusPipelineBusy = false
         slackStatusTransitionGeneration += 1
         slackStreakGeneration += 1
     }
@@ -355,7 +367,7 @@ final class DefaultPresenceCoordinator: PresenceCoordinating {
     /// presence that requested it — presence→presence transitions inside the
     /// streak queue their write (the newest wins) and the pump runs it when
     /// the capture responds. Only the streak ENDING discards the pipeline.
-    private func overwriteSlackStatus(_ write: @escaping (@escaping () -> Void) -> Void) {
+    private func overwriteSlackStatus(_ write: @escaping (@escaping (Bool) -> Void) -> Void) {
         guard !slackStatusSyncPausedForPresence else { return }
         if didOverrideStatusForPresence {
             // fix review finding 2: while the FIRST capture or the first SET
@@ -363,6 +375,12 @@ final class DefaultPresenceCoordinator: PresenceCoordinating {
             // against the profile — queue the write instead.
             guard didWriteStatusForPresence else {
                 pendingStatusWrite = write
+                // round-3 R2: a write queued while the pipeline is NOT
+                // actually busy (the first SET failed and freed it) must not
+                // wait for a completion that already fired — pump it now.
+                if !streakStatusPipelineBusy {
+                    pumpPendingStatusWrite()
+                }
                 return
             }
             let generation = slackStatusTransitionGeneration
@@ -375,7 +393,7 @@ final class DefaultPresenceCoordinator: PresenceCoordinating {
                       !self.slackStatusSyncPausedForPresence else { return }
                 switch liveness {
                 case .live:
-                    write { }
+                    write { _ in }
                 case .changedManually:
                     self.pauseSlackStatusSyncForPresence()
                 case .unverified:
@@ -389,11 +407,22 @@ final class DefaultPresenceCoordinator: PresenceCoordinating {
             didOverrideStatusForPresence = true
             let streakGeneration = slackStreakGeneration
             pendingStatusWrite = write
+            streakStatusPipelineBusy = true
             slackService.saveCurrentStatus { [weak self] _ in
-                guard let self,
-                      // round-2 R1: the streak is over (real rest happened) —
-                      // the whole pipeline is discarded, not just re-targeted.
-                      self.slackStreakGeneration == streakGeneration,
+                guard let self else { return }
+                // Only the CURRENT streak's capture may free the pipeline —
+                // a stale completion (its streak already ended) must not
+                // clear a newer streak's in-flight marker.
+                if self.slackStreakGeneration == streakGeneration {
+                    self.streakStatusPipelineBusy = false
+                }
+                // round-2 R1: the streak is over (real rest happened) —
+                // the whole pipeline is discarded, not just re-targeted.
+                // round-3 R1b: the winner identity is verified AT EXECUTION —
+                // the pump only ever runs the CURRENT slot, which a winner
+                // change (including manual focus) has already re-aimed or
+                // emptied, never the requesting presence's own write.
+                guard self.slackStreakGeneration == streakGeneration,
                       !self.slackStatusSyncPausedForPresence else { return }
                 self.pumpPendingStatusWrite()
             }
@@ -408,23 +437,37 @@ final class DefaultPresenceCoordinator: PresenceCoordinating {
         performStreakStatusWrite(write)
     }
 
-    /// round-2 R2: `didWriteStatusForPresence` flips only when the SET has
-    /// settled. If the streak ENDED while the SET was in flight, the write
-    /// landed on a dead presence — the repair restores the streak-start
-    /// snapshot so Focally's status is not left pinned. If a NEWER streak
-    /// already owns the profile, its own pipeline handles it (narrow window;
-    /// it self-heals on the next re-apply).
-    private func performStreakStatusWrite(_ write: @escaping (@escaping () -> Void) -> Void) {
+    /// round-2 R2 + round-3 R2: `didWriteStatusForPresence` flips only when
+    /// the SET SUCCEEDED and the streak is still the one the write targeted
+    /// (validated BEFORE marking, not after). A failed SET never counts as
+    /// the streak's confirmed write, but it frees the pipeline — the newest
+    /// queued write runs as the retry. If the streak ENDED while a
+    /// SUCCESSFUL SET was in flight, the write landed on a dead presence —
+    /// the repair restores the streak-start snapshot so Focally's status is
+    /// not left pinned. If a NEWER streak already owns the profile, its own
+    /// pipeline handles it (narrow window; it self-heals on the next
+    /// re-apply).
+    private func performStreakStatusWrite(_ write: @escaping (@escaping (Bool) -> Void) -> Void) {
         let streakGeneration = slackStreakGeneration
-        write { [weak self] in
+        streakStatusPipelineBusy = true
+        write { [weak self] succeeded in
             guard let self else { return }
-            self.didWriteStatusForPresence = true
-            guard self.slackStreakGeneration == streakGeneration else {
-                if self.currentPresence == .idle {
+            // Only the CURRENT streak's SET may free the pipeline — a stale
+            // completion (its streak already ended) must not clear a newer
+            // streak's in-flight marker.
+            if self.slackStreakGeneration == streakGeneration {
+                self.streakStatusPipelineBusy = false
+            }
+            guard succeeded, self.slackStreakGeneration == streakGeneration else {
+                if succeeded, self.currentPresence == .idle {
                     self.restoreStreakSnapshotAtRest()
                 }
+                // round-3 R2: a failed SET is not the streak's write — but the
+                // pipeline is free, so the newest queued write may retry.
+                self.pumpPendingStatusWrite()
                 return
             }
+            self.didWriteStatusForPresence = true
             self.pumpPendingStatusWrite()
         }
     }
@@ -633,7 +676,12 @@ final class DefaultPresenceCoordinator: PresenceCoordinating {
             // restored at real rest). A FULL reset happens ONLY at streak
             // boundaries — never on a meeting-ID change under the same
             // winning call (round-2 R4).
+            // round-3 R1b: the cancel is the point — manual focus writes its
+            // status DIRECTLY, so without dying here the outgoing winner's
+            // queued write would land over the focus status when the streak's
+            // pending capture responds.
             bumpSlackStatusTransitionGeneration()
+            pendingStatusWrite = nil
         }
         switch winner {
         case .activeCall(let client):
@@ -664,13 +712,15 @@ final class DefaultPresenceCoordinator: PresenceCoordinating {
                 let expiration = Int(now().addingTimeInterval(4 * 3600).timeIntervalSince1970)
                 // round-2 R2: the write reports when its SET settles — the
                 // pipeline marks it real only then.
+                // round-3 R2: done carries SUCCESS — a failed SET never
+                // confirms the streak's write.
                 overwriteSlackStatus { [weak self] done in
                     self?.slackService.setStatus(
                         text: settings.sanitizedStatusMessage,
                         expirationTimestamp: expiration,
                         taskEmoji: resolved.emoji,
                         fallbackEmoji: self?.slackService.savedStatusEmoji(),
-                        completion: { _ in done() }
+                        completion: { if case .success = $0 { done(true) } else { done(false) } }
                     )
                 }
             } else {
@@ -785,13 +835,15 @@ final class DefaultPresenceCoordinator: PresenceCoordinating {
                 : nil
             // round-2 R2: the write reports when its SET settles — the
             // pipeline marks it real only then.
+            // round-3 R2: done carries SUCCESS — a failed SET never confirms
+            // the streak's write.
             overwriteSlackStatus { [weak self] done in
                 self?.slackService.setStatus(
                     text: text,
                     expirationTimestamp: Int(meeting.endTime.timeIntervalSince1970),
                     taskEmoji: eventEmoji,
                     fallbackEmoji: nil,
-                    completion: { _ in done() }
+                    completion: { if case .success = $0 { done(true) } else { done(false) } }
                 )
             }
         } else {
