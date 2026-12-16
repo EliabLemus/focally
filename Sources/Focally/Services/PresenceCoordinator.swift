@@ -151,11 +151,20 @@ extension DNDService {
 /// call-reliability 4.2 — ownership ledger seam consumed by the coordinator:
 /// external DND at call start is registered, never released; owned DND is
 /// released exactly once after verified deactivation.
+/// fix-dnd-ownership-lifecycle: the ledger (not the coordinator) owns the
+/// release timing — the coordinator mirrors the verified completion.
 @MainActor
 protocol SystemDNDOwnershipLedging: AnyObject {
     func registerOwnedSystemDND()
     func registerExternalSystemDND()
     func releaseOwnedSystemDNDAfterVerifiedDeactivation()
+    /// Registered-ownership query — the terminate path must NOT deactivate
+    /// external (user) DND on quit.
+    var isSystemDNDOwnedByFocally: Bool { get }
+    /// Fired when the ledger completes an owned release after externally
+    /// verified deactivation — the coordinator mirrors `ownsSystemDND` from
+    /// this notification instead of clearing the flag up front.
+    var onOwnedSystemDNDReleased: (() -> Void)? { get set }
 }
 
 extension DNDReliabilityService: SystemDNDOwnershipLedging {}
@@ -213,7 +222,15 @@ final class DefaultPresenceCoordinator: PresenceCoordinating {
     private(set) var wantsSystemDND = false
     private var ownedSlackDNDRequest: SlackDNDRequest?
     /// 4.2: ownership ledger (DNDReliabilityService in production).
-    var dndOwnershipLedger: (any SystemDNDOwnershipLedging)?
+    /// fix-dnd-ownership-lifecycle: the ledger reports each verified owned
+    /// release — `ownsSystemDND` mirrors it and is never cleared up front.
+    var dndOwnershipLedger: (any SystemDNDOwnershipLedging)? {
+        didSet {
+            dndOwnershipLedger?.onOwnedSystemDNDReleased = { [weak self] in
+                self?.ownsSystemDND = false
+            }
+        }
+    }
     /// 3.2: notice-mode captures — soft presence (no DND/pause/status).
     private(set) var isNoticePresenceActive = false
     private var noticeCallClients: [CallClient] = []
@@ -432,6 +449,10 @@ final class DefaultPresenceCoordinator: PresenceCoordinating {
         CallActivityTracker.shared.isCallActive = false
         // 4.3: blocking cleanup — the process is dying; no fire-and-forget.
         slackService.clearStatusSynchronously(timeoutSeconds: 3)
+        // fix-dnd-ownership-lifecycle: consult the REGISTERED ownership before
+        // the synchronous deactivation — external (user) DND must survive the
+        // quit. The blocking Slack clear above still runs either way.
+        guard dndOwnershipLedger?.isSystemDNDOwnedByFocally ?? ownsSystemDND else { return }
         if dndService.performSynchronousDeactivationCleanup(timeoutSeconds: 3) {
             ownsSystemDND = false
             dndOwnershipLedger?.releaseOwnedSystemDNDAfterVerifiedDeactivation()
@@ -605,22 +626,28 @@ final class DefaultPresenceCoordinator: PresenceCoordinating {
         wantsSystemDND = shouldActivate
         if shouldActivate {
             // 4.2: DND already on and not ours → external ownership (never
-            // released by Focally). Ours (orphan of a failed release) is reused.
-            guard !ownsSystemDND else { return }
+            // released by Focally). Ours and still on is reused. Ours with a
+            // pending (unverified) release already flipped the DND-service
+            // mirror off → re-activate: fix-dnd-ownership-lifecycle, wants
+            // came back before the release was confirmed.
             if dndService.isDNDActive {
-                dndOwnershipLedger?.registerExternalSystemDND()
+                if !ownsSystemDND {
+                    dndOwnershipLedger?.registerExternalSystemDND()
+                }
                 return
             }
             dndService.activateDND()
             ownsSystemDND = true
             dndOwnershipLedger?.registerOwnedSystemDND()
         } else if ownsSystemDND {
-            if dndService.isDNDActive {
-                dndService.deactivateDND()
-                ownsSystemDND = false
-                dndOwnershipLedger?.releaseOwnedSystemDNDAfterVerifiedDeactivation()
-            } else {
-                dndService.deactivateDND()
+            // fix-dnd-ownership-lifecycle: the coordinator NO LONGER clears
+            // ownsSystemDND or the persisted marker here — the reliability
+            // service clears both only after externally verifying the DND is
+            // off (then notifies via onOwnedSystemDNDReleased). A process
+            // death in between leaves the marker for launch reconciliation.
+            let mirrorWasActive = dndService.isDNDActive
+            dndService.deactivateDND()
+            if !mirrorWasActive {
                 scheduleDNDReconciliation { [weak self] in
                     self?.reconcilePendingSystemDNDRelease()
                 }
@@ -630,9 +657,10 @@ final class DefaultPresenceCoordinator: PresenceCoordinating {
 
     private func reconcilePendingSystemDNDRelease() {
         guard ownsSystemDND, !wantsSystemDND else { return }
+        // fix-dnd-ownership-lifecycle: re-request the deactivation only — the
+        // release itself completes through the ledger's verified path
+        // (onOwnedSystemDNDReleased); this method never clears ownership.
         dndService.deactivateDND()
-        ownsSystemDND = false
-        dndOwnershipLedger?.releaseOwnedSystemDNDAfterVerifiedDeactivation()
     }
 
     private func applySlackDND(request: SlackDNDRequest?) {

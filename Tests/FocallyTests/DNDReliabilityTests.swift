@@ -645,4 +645,77 @@ final class DNDReliabilityTests {
         #expect(clock.delays == DNDReliabilityService.deactivationRetryDelaysSeconds)
         #expect(service.hasPendingDeactivationRelease) // ownership retained, never orphaned
     }
+
+    // MARK: fix-dnd-ownership-lifecycle — marker survives until external confirmation
+
+    @Test func ordinaryReleaseRetainsMarkerUntilExternalConfirmationThenClearsAndNotifies() async {
+        // The ordinary release path: deactivation REQUESTED, but the
+        // ownership marker (in-memory + persisted) only clears once the
+        // external verifier confirms the DND is off — a process death in
+        // between leaves the marker for launch reconciliation.
+        let verifier = FakeFocusVerifier()
+        verifier.isFocusActive = true // DND still on — no confirmation yet
+        let escalator = FakeShortcutEscalator()
+        let defaults = makeLaunchDefaults(markerSet: false)
+        let service = DNDReliabilityService(
+            core: FakeDNDCore(),
+            verifier: verifier,
+            escalator: escalator,
+            verificationDelay: { await Task.yield() },
+            isShortcutsFirstOS: { true },
+            retryDelay: { _ in }, // zeroed: retries are instant
+            ownershipDefaults: defaults
+        )
+        var releaseNotifications = 0
+        service.onOwnedSystemDNDReleased = { releaseNotifications += 1 }
+
+        service.registerOwnedSystemDND()
+        #expect(defaults.bool(forKey: DNDReliabilityService.ownedSystemDNDDefaultsKey))
+        #expect(service.isSystemDNDOwnedByFocally)
+
+        service.deactivationRequested()
+        let pending = await waitUntil { service.hasPendingDeactivationRelease }
+        #expect(pending) // verification still sees the Focus on → retries own the release
+        #expect(service.systemDNDOwnership == .ownedByFocally) // the marker survives
+        #expect(defaults.bool(forKey: DNDReliabilityService.ownedSystemDNDDefaultsKey))
+        #expect(releaseNotifications == 0) // nothing cleared or notified yet
+
+        // The external truth settles: the retry verification confirms off.
+        verifier.isFocusActive = false
+        let cleared = await waitUntil { service.systemDNDOwnership == .none }
+        #expect(cleared)
+        #expect(!defaults.bool(forKey: DNDReliabilityService.ownedSystemDNDDefaultsKey))
+        #expect(!service.isSystemDNDOwnedByFocally)
+        #expect(releaseNotifications == 1) // the coordinator mirror hook fired
+    }
+
+    // MARK: fix-dnd-ownership-lifecycle — startup wiring consequence
+
+    @Test func dndServiceActivationIsShortcutFirstOnceReliabilityIsWired() async {
+        // OnItFocusApp now assigns `dndService.reliabilityService` BEFORE
+        // `timerService.restoreSessionIfNeeded()`: a restored session whose
+        // mode needs DND activates through the shortcut-first route instead
+        // of the "no reliability service" legacy CFPreferences branch.
+        // (The AppDelegate ordering itself is the integration-exclusive
+        // composition; this test pins its observable consequence.)
+        guard DNDService.prefersShortcutsFirst else { return } // legacy OS: route absent
+        let verifier = FakeFocusVerifier()
+        verifier.isFocusActive = true
+        let escalator = FakeShortcutEscalator()
+        let service = DNDReliabilityService(
+            core: FakeDNDCore(),
+            verifier: verifier,
+            escalator: escalator,
+            verificationDelay: { await Task.yield() },
+            isShortcutsFirstOS: { true }
+        )
+        let dndService = DNDService()
+        dndService.reliabilityService = service // the pre-restore wiring
+
+        dndService.activateDND() // what a restored DND-enabled session triggers
+
+        let shortcutFirst = await waitUntil { !escalator.invocations.isEmpty }
+        #expect(shortcutFirst) // the shortcut-first route was exercised
+        #expect(dndService.isDNDActive)
+    }
 }
