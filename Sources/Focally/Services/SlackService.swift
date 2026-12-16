@@ -601,6 +601,15 @@ class SlackService {
         }
     }
 
+    /// round-2 R1a: the presence (streak) that requested a still-pending
+    /// capture ended before its response landed — bump the generation so the
+    /// late response is discarded BEFORE storing. The capture's validity is
+    /// now the generation at REQUEST time (the requesting presence is no
+    /// longer vigente), not only "no newer capture started".
+    func invalidatePendingStatusCaptures() {
+        statusCaptureGeneration += 1
+    }
+
     /// slack-clear-fallback: backoff before the single profile-fetch retry in
     /// restoreSavedStatus (tests zero it via clearStatusRetryDelay).
     static let restoreFetchRetryDelaySeconds: TimeInterval = 2
@@ -668,6 +677,11 @@ class SlackService {
     /// Restore de UN workspace — espejo de la lógica single-workspace
     /// (fetch con retry único, mismatch manual se respeta, fallo de
     /// escritura cae a clear).
+    /// round-2 R3: the expected live reference is captured HERE, at the
+    /// START of this restore — a newer presence's write landing mid-restore
+    /// updates the live `focallySetStatusByWorkspace`; comparing the fetched
+    /// profile against the CAPTURED reference makes the stale restore
+    /// mismatch (and keep the newer status) instead of overwriting it.
     private func restoreWorkspace(
         _ engine: WorkspaceEngine,
         retriedFetch: Bool = false,
@@ -679,10 +693,18 @@ class SlackService {
             completion(.clearedAsFallback)
             return
         }
+        let expectedReference = focallySetStatusByWorkspace[engine.metadata.id]
         fetchCurrentProfile(engine: engine) { [weak self] current in
             DispatchQueue.main.async {
                 guard let self else { completion(.unavailable); return }
-                self.finishRestoreWorkspace(engine, saved: saved, current: current, retriedFetch: retriedFetch, completion: completion)
+                self.finishRestoreWorkspace(
+                    engine,
+                    saved: saved,
+                    expectedReference: expectedReference,
+                    current: current,
+                    retriedFetch: retriedFetch,
+                    completion: completion
+                )
             }
         }
     }
@@ -693,6 +715,7 @@ class SlackService {
     private func finishRestoreWorkspace(
         _ engine: WorkspaceEngine,
         saved: SlackStatusSnapshot,
+        expectedReference: SlackStatusSnapshot?,
         current: SlackStatusSnapshot?,
         retriedFetch: Bool,
         completion: @escaping (SlackStatusRestoreOutcome) -> Void
@@ -704,7 +727,14 @@ class SlackService {
                 self?.fetchCurrentProfile(engine: engine) { [weak self] current in
                     DispatchQueue.main.async {
                         guard let self else { completion(.unavailable); return }
-                        self.finishRestoreWorkspace(engine, saved: saved, current: current, retriedFetch: true, completion: completion)
+                        self.finishRestoreWorkspace(
+                            engine,
+                            saved: saved,
+                            expectedReference: expectedReference,
+                            current: current,
+                            retriedFetch: true,
+                            completion: completion
+                        )
                     }
                 }
             }
@@ -718,8 +748,20 @@ class SlackService {
             completion(.clearedAsFallback)
             return
         }
-        guard current == focallySetStatusByWorkspace[engine.metadata.id] else {
+        // round-2 R3: compare against the reference captured at restore
+        // START — not the live (possibly newer) one. A newer presence's
+        // write observed by this late fetch is a mismatch, so the stale
+        // restore never overwrites it.
+        guard current == expectedReference else {
             logger.info("Slack status restore skipped: live status was changed after Focally set it (workspace \(engine.metadata.name)); keeping the user's status")
+            completion(.keptManualStatus)
+            return
+        }
+        // round-2 R3: re-check the LIVE reference right before writing — a
+        // newer Focally write landing between the fetch and this write must
+        // not be clobbered by the stale restore either.
+        guard focallySetStatusByWorkspace[engine.metadata.id] == expectedReference else {
+            logger.info("Slack status restore discarded: a newer Focally write took over the profile (workspace \(engine.metadata.name))")
             completion(.keptManualStatus)
             return
         }
@@ -766,19 +808,27 @@ class SlackService {
         }
     }
 
-    /// 6.2: checks the live profile against the status Focally last set — en
-    /// TODOS los workspaces (AND).
-    /// fix review finding 2: a failed fetch (current == nil) is NOT evidence
-    /// that Focally's status is still live — reporting live on nil would let
-    /// a re-apply write over an unknown (possibly user-manual) profile.
-    func confirmFocallyStatusStillLive(completion: @escaping (Bool) -> Void) {
+    /// 6.2 / round-2 R2: checks the live profile against the status Focally
+    /// last set — en TODOS los workspaces. Tri-state: a REAL value that
+    /// differs is `.changedManually` (definitive manual change → pause); a
+    /// FAILED fetch (current == nil) is `.unverified` — NOT evidence of a
+    /// manual change, so the caller retries on the next re-apply instead of
+    /// pausing the sync for the rest of the presence.
+    func confirmFocallyStatusStillLive(completion: @escaping (SlackStatusLiveness) -> Void) {
         fetchCurrentProfiles { [weak self] fetched in
-            guard let self else { completion(false); return }
-            let live = fetched.allSatisfy { engine, current in
-                guard let current else { return false }
-                return current == self.focallySetStatusByWorkspace[engine.metadata.id]
+            guard let self else { completion(.unverified); return }
+            var sawUnverified = false
+            for (engine, current) in fetched {
+                guard let current else {
+                    sawUnverified = true
+                    continue
+                }
+                if current != self.focallySetStatusByWorkspace[engine.metadata.id] {
+                    completion(.changedManually)
+                    return
+                }
             }
-            completion(live)
+            completion(sawUnverified ? .unverified : .live)
         }
     }
 

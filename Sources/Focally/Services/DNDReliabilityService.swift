@@ -87,7 +87,13 @@ final class DNDReliabilityService {
     /// verified — callers (PresenceCoordinator) must retain `ownsSystemDND`
     /// while this is set so the failed release is never orphaned.
     private(set) var hasPendingDeactivationRelease = false
-    private var isRetryingDeactivation = false
+    /// round-2 R6: retry-loop EPOCH. Every scheduled retry loop owns the
+    /// current epoch; a newer release bumps it and schedules its OWN retries
+    /// without waiting for a cancelled (still-suspended) task to exit. The
+    /// superseded loop observes the bump at its next checkpoint and leaves
+    /// without touching anything — there is no boolean left stuck true, so
+    /// Focus can never stay on because a second release was discarded.
+    private var deactivationRetryEpoch = 0
     /// fix-dnd-ownership-lifecycle: fired when a Focally-owned release is
     /// completed by EXTERNAL verification — the coordinator mirrors its
     /// `ownsSystemDND` flag from this notification instead of clearing the
@@ -185,22 +191,22 @@ final class DNDReliabilityService {
     /// Schedules the deactivation retry loop after a failed release escalation.
     /// `hasPendingDeactivationRelease` (and thus the caller's ownership) is
     /// retained until the Control Center boolean confirms DND is off.
+    /// round-2 R6: no boolean gate, no defer. Each scheduling bumps the epoch
+    /// and owns it; a superseded loop exits at its checkpoints. A second
+    /// release while the first loop's task is still suspended (cancelled but
+    /// parked in its backoff) gets its OWN retries immediately.
     private func scheduleDeactivationReleaseRetries() {
-        guard !isRetryingDeactivation else { return }
-        isRetryingDeactivation = true
+        deactivationRetryEpoch += 1
+        let epoch = deactivationRetryEpoch
         hasPendingDeactivationRelease = true
         pendingVerificationTask?.cancel()
         pendingVerificationTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            // fix review finding 6: EVERY exit of this task — including the
-            // cancellation checkpoints below — resets the retry gate. A
-            // cancelled retry that returned without resetting left
-            // `isRetryingDeactivation` stuck true, blocking every future
-            // release's retries (Focus could stay on forever).
-            defer { self.isRetryingDeactivation = false }
             for (index, delay) in Self.deactivationRetryDelaysSeconds.enumerated() {
                 await self.retryDelay(delay) // tests: fake sleep advances fake clock
-                guard !Task.isCancelled else { return }
+                // round-2 R6: superseded (a newer release scheduled its own
+                // retries) or cancelled — exit without resetting any gate.
+                guard !Task.isCancelled, self.deactivationRetryEpoch == epoch else { return }
                 self.record(.deactivationRetryScheduled(attempt: index + 1, delaySeconds: delay))
                 do {
                     try await self.escalator.runFocusByName(self.focusModeName)
@@ -209,7 +215,7 @@ final class DNDReliabilityService {
                     continue
                 }
                 await self.verificationDelay()
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, self.deactivationRetryEpoch == epoch else { return }
                 if !self.verifier.isAnyFocusActive() {
                     // Externally verified: only now is ownership cleared.
                     self.record(.verificationConfirmed(targetActive: false))
@@ -227,7 +233,6 @@ final class DNDReliabilityService {
 
     private func finishDeactivationRelease() {
         hasPendingDeactivationRelease = false
-        isRetryingDeactivation = false
         if systemDNDOwnership == .ownedByFocally {
             systemDNDOwnership = .none
             ownershipDefaults.set(false, forKey: Self.ownedSystemDNDDefaultsKey)

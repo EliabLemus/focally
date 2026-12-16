@@ -721,7 +721,7 @@ private final class RecordingSlackService: PresenceSlackServicing {
     /// slack-clear-fallback: what the fake's restoreSavedStatus reports.
     var restoreOutcome: SlackStatusRestoreOutcome = .restored
     private let acceptsDNDRequests: Bool
-    private let confirmLiveResult: Bool
+    private let confirmLiveResult: SlackStatusLiveness
     private(set) var allWrites: [Write] = []
     private(set) var statuses: [Status] = []
     private(set) var dndWrites: [DNDWrite] = []
@@ -730,7 +730,10 @@ private final class RecordingSlackService: PresenceSlackServicing {
 
     init(acceptsDNDRequests: Bool = true, confirmLiveResult: Bool = true) {
         self.acceptsDNDRequests = acceptsDNDRequests
-        self.confirmLiveResult = confirmLiveResult
+        // round-2 R2: tri-state liveness — `false` historically meant "the
+        // user changed it manually", which is `.changedManually`, never
+        // `.unverified`.
+        self.confirmLiveResult = confirmLiveResult ? .live : .changedManually
     }
 
     func savedStatusEmoji() -> String { ":saved:" }
@@ -746,7 +749,7 @@ private final class RecordingSlackService: PresenceSlackServicing {
         completion?(restoreOutcome)
     }
 
-    func confirmFocallyStatusStillLive(completion: @escaping (Bool) -> Void) {
+    func confirmFocallyStatusStillLive(completion: @escaping (SlackStatusLiveness) -> Void) {
         confirmLiveCalls += 1
         completion(confirmLiveResult)
     }

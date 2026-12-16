@@ -76,6 +76,16 @@ protocol PresenceSlackServicing: AnyObject {
     var workspaceEmojiCodes: [String] { get }
     func savedStatusEmoji() -> String
     func setStatus(text: String, expirationTimestamp: Int, taskEmoji: String?, fallbackEmoji: String?)
+    /// round-2 R2: completion-aware write. The presence pipeline treats a
+    /// write as REAL only once this fires — the re-apply confirmation must
+    /// not read the profile while the SET is still in flight.
+    func setStatus(
+        text: String,
+        expirationTimestamp: Int,
+        taskEmoji: String?,
+        fallbackEmoji: String?,
+        completion: ((Result<Void, Error>) -> Void)?
+    )
     func clearStatus()
     @discardableResult
     func requestSlackDNDSnooze(minutes: Int) -> Bool
@@ -85,14 +95,18 @@ protocol PresenceSlackServicing: AnyObject {
     /// this requirement. There is deliberately NO default implementation —
     /// an empty default is exactly how the pre-fetch silently never ran.
     func saveCurrentStatus(completion: ((SlackStatusSnapshot?) -> Void)?)
+    /// round-2 R1a: the presence (streak) that requested a still-pending
+    /// capture ended — the late capture response must be discarded BEFORE
+    /// it is stored (generation at request time, not only "no newer capture
+    /// started").
+    func invalidatePendingStatusCaptures()
     /// slack-clear-fallback: restore reports what actually happened. Every
     /// non-mismatch failure path falls back to `clearStatus()` inside the
     /// service — callers never need to clear again on a failed restore.
     func restoreSavedStatus(completion: ((SlackStatusRestoreOutcome) -> Void)?)
-    /// True when the live Slack profile still shows the status Focally set
-    /// (users.profile.get check). False → the user changed it manually and
-    /// status sync pauses until the next presence transition (6.2).
-    func confirmFocallyStatusStillLive(completion: @escaping (Bool) -> Void)
+    /// 6.2 / round-2 R2: live-profile check, tri-state. A failed fetch is
+    /// `.unverified` — NOT evidence of a manual change.
+    func confirmFocallyStatusStillLive(completion: @escaping (SlackStatusLiveness) -> Void)
     /// call-reliability 4.3: blocking status clear for the terminate path.
     @discardableResult
     func clearStatusSynchronously(timeoutSeconds: TimeInterval) -> Bool
@@ -112,12 +126,40 @@ enum SlackStatusRestoreOutcome: Equatable {
     case unavailable
 }
 
+/// round-2 R2: tri-state answer of the live-profile confirmation (6.2).
+enum SlackStatusLiveness: Equatable {
+    /// Every workspace's live profile still shows the status Focally set.
+    case live
+    /// A workspace's live profile shows a different REAL status — the user
+    /// changed it manually; status sync pauses until the next transition.
+    case changedManually
+    /// The confirmation fetch failed — unknown, NOT a manual change. The
+    /// caller retries on the next re-apply instead of pausing (round-2 R2).
+    case unverified
+}
+
 extension PresenceSlackServicing {
     /// Default for test fakes: no workspace emoji list loaded, so the
     /// unknown-shortcode warning (TASK-058) is silently skipped.
     var workspaceEmojiCodes: [String] { [] }
+    /// Test fakes answer the capture synchronously — nothing to invalidate
+    /// (round-2 R1a default).
+    func invalidatePendingStatusCaptures() {}
+    /// round-2 R2 default for fakes: the 4-arg write is synchronous, so the
+    /// SET counts as settled immediately. The real service implements the
+    /// true async completion.
+    func setStatus(
+        text: String,
+        expirationTimestamp: Int,
+        taskEmoji: String?,
+        fallbackEmoji: String?,
+        completion: ((Result<Void, Error>) -> Void)?
+    ) {
+        setStatus(text: text, expirationTimestamp: expirationTimestamp, taskEmoji: taskEmoji, fallbackEmoji: fallbackEmoji)
+        completion?(.success(()))
+    }
     func restoreSavedStatus(completion: ((SlackStatusRestoreOutcome) -> Void)?) { completion?(.restored) }
-    func confirmFocallyStatusStillLive(completion: @escaping (Bool) -> Void) { completion(true) }
+    func confirmFocallyStatusStillLive(completion: @escaping (SlackStatusLiveness) -> Void) { completion(.live) }
     func clearStatusSynchronously(timeoutSeconds: TimeInterval) -> Bool { false }
 }
 
@@ -259,24 +301,40 @@ final class DefaultPresenceCoordinator: PresenceCoordinating {
     /// (the capture's completion ran for this presence). `didOverride…` alone
     /// is optimistic — a presence that ends while its capture is still
     /// pending overwrote nothing, so idle must neither restore nor clear.
+    /// round-2 R2: it flips only once the SET has SETTLED (its completion
+    /// ran) — flipping before that let a re-apply confirm against the
+    /// pre-write profile and declare a false manual override.
     private var didWriteStatusForPresence = false
     private var slackStatusSyncPausedForPresence = false
     /// fix-presence-slack-state-loss: bumped on every presence transition. A
     /// first write whose capture completion arrives after the presence ended
     /// or changed (generation moved) is discarded.
     private var slackStatusTransitionGeneration = 0
-    /// fix review finding 4: generation-only transition reset — the outgoing
-    /// presence's pause/override flags survive INTO `applyIdle`, which
-    /// consumes them (no write / restore) and performs the full reset at its
-    /// end. Pending writes of the outgoing presence still die.
+    /// round-2 R1/R1b: streak generation — bumped ONLY at streak boundaries
+    /// (idle→presence, presence→idle). A streak is the whole run of
+    /// consecutive non-idle winning presences. The capture requested at
+    /// streak START stays valid for the entire streak (a presence→presence
+    /// transition reuses it; nothing is re-captured mid-streak) and is the
+    /// snapshot restored ONCE at real rest — intermediate statuses are never
+    /// captured or restored.
+    private var slackStreakGeneration = 0
+    /// round-2 R1b/R2: the LATEST desired write while the streak's pipeline
+    /// is busy (capture pending or the first SET in flight). A presence that
+    /// takes over mid-pipeline replaces the queued write; the pump runs the
+    /// newest one when the pipeline frees.
+    private var pendingStatusWrite: (((@escaping () -> Void) -> Void))?
     private func bumpSlackStatusTransitionGeneration() {
         slackStatusTransitionGeneration += 1
     }
+    /// Streak boundary (start or end): the full reset. Everything the streak
+    /// accumulated — capture, write record, pause, queued write — dies here.
     private func resetSlackSyncForTransition() {
         didOverrideStatusForPresence = false
         didWriteStatusForPresence = false
         slackStatusSyncPausedForPresence = false
+        pendingStatusWrite = nil
         slackStatusTransitionGeneration += 1
+        slackStreakGeneration += 1
     }
     /// 6.2: Slack status sync paused (manual override detected) until the next
     /// presence transition.
@@ -293,37 +351,81 @@ final class DefaultPresenceCoordinator: PresenceCoordinating {
     /// completion — it must not race the fetch. If the presence ended or
     /// changed (generation moved) or the sync paused before the completion
     /// arrives, the write is discarded without a visible error.
-    private func overwriteSlackStatus(_ write: @escaping () -> Void) {
+    /// round-2 R1/R1b: the capture belongs to the STREAK, not to the single
+    /// presence that requested it — presence→presence transitions inside the
+    /// streak queue their write (the newest wins) and the pump runs it when
+    /// the capture responds. Only the streak ENDING discards the pipeline.
+    private func overwriteSlackStatus(_ write: @escaping (@escaping () -> Void) -> Void) {
         guard !slackStatusSyncPausedForPresence else { return }
         if didOverrideStatusForPresence {
-            // fix review finding 2: while the FIRST capture is still pending
-            // the live-vs-set baseline (`focallySetStatusByWorkspace`) is
-            // empty — comparing against it would declare a false manual
-            // override. The pending capture's completion chains the write, so
-            // this re-apply is a deliberate no-op.
-            guard didWriteStatusForPresence else { return }
+            // fix review finding 2: while the FIRST capture or the first SET
+            // is still in flight, the live-vs-set baseline is not comparable
+            // against the profile — queue the write instead.
+            guard didWriteStatusForPresence else {
+                pendingStatusWrite = write
+                return
+            }
             let generation = slackStatusTransitionGeneration
-            slackService.confirmFocallyStatusStillLive { [weak self] live in
+            slackService.confirmFocallyStatusStillLive { [weak self] liveness in
                 guard let self,
                       // fix review finding 2: the presence may have ended while
                       // this confirmation query was in flight — a generation
                       // mismatch discards the write instead of landing it.
                       self.slackStatusTransitionGeneration == generation,
                       !self.slackStatusSyncPausedForPresence else { return }
-                if live { write() } else { self.pauseSlackStatusSyncForPresence() }
+                switch liveness {
+                case .live:
+                    write { }
+                case .changedManually:
+                    self.pauseSlackStatusSyncForPresence()
+                case .unverified:
+                    // round-2 R2: a failed confirmation GET is not evidence of
+                    // a manual change — no write, no pause; the next re-apply
+                    // retries the confirmation.
+                    self.callEmojiLogger.info("Slack status confirmation fetch failed; the next re-apply will retry it")
+                }
             }
         } else {
             didOverrideStatusForPresence = true
-            let generation = slackStatusTransitionGeneration
+            let streakGeneration = slackStreakGeneration
+            pendingStatusWrite = write
             slackService.saveCurrentStatus { [weak self] _ in
                 guard let self,
-                      self.slackStatusTransitionGeneration == generation,
+                      // round-2 R1: the streak is over (real rest happened) —
+                      // the whole pipeline is discarded, not just re-targeted.
+                      self.slackStreakGeneration == streakGeneration,
                       !self.slackStatusSyncPausedForPresence else { return }
-                // fix review finding 1: from here the overwrite is real — the
-                // end of this presence restores (never blindly clears).
-                self.didWriteStatusForPresence = true
-                write()
+                self.pumpPendingStatusWrite()
             }
+        }
+    }
+
+    /// round-2 R1b/R2: runs the queued write once the streak's pipeline is
+    /// free (the capture responded, or the previous SET settled).
+    private func pumpPendingStatusWrite() {
+        guard let write = pendingStatusWrite else { return }
+        pendingStatusWrite = nil
+        performStreakStatusWrite(write)
+    }
+
+    /// round-2 R2: `didWriteStatusForPresence` flips only when the SET has
+    /// settled. If the streak ENDED while the SET was in flight, the write
+    /// landed on a dead presence — the repair restores the streak-start
+    /// snapshot so Focally's status is not left pinned. If a NEWER streak
+    /// already owns the profile, its own pipeline handles it (narrow window;
+    /// it self-heals on the next re-apply).
+    private func performStreakStatusWrite(_ write: @escaping (@escaping () -> Void) -> Void) {
+        let streakGeneration = slackStreakGeneration
+        write { [weak self] in
+            guard let self else { return }
+            self.didWriteStatusForPresence = true
+            guard self.slackStreakGeneration == streakGeneration else {
+                if self.currentPresence == .idle {
+                    self.restoreStreakSnapshotAtRest()
+                }
+                return
+            }
+            self.pumpPendingStatusWrite()
         }
     }
 
@@ -373,38 +475,26 @@ final class DefaultPresenceCoordinator: PresenceCoordinating {
     func manualFocusStarted(mode: FocusMode, systemDNDEnabled: Bool) {
         manualMode = mode.sanitized()
         manualSystemDNDEnabled = systemDNDEnabled
-        resetSlackSyncForTransition()
+        // round-2 R1b: focus is just another presence inside the streak —
+        // the streak's capture/write record survive (restored at real rest).
+        // The old unconditional reset here is what lost the outgoing
+        // presence's write record mid-streak.
         applyWinningPresence()
     }
 
     func manualFocusEnded() {
         manualMode = nil
-        resetSlackSyncForTransition()
         applyWinningPresence()
     }
 
     func calendarMeetingUpdated(_ meeting: CalendarMeeting?) {
-        let changed = meeting?.id != rememberedMeeting?.id
+        // round-2 R4: NO slack-sync bookkeeping here — applyWinningPresence
+        // derives the streak/transition semantics from the ACTUAL winner. A
+        // meeting-ID change while the same call keeps winning no longer
+        // resets anything (the old full reset here re-captured and overwrote
+        // a status the user had set manually); a meeting change under focus
+        // never reaches an apply at all (focus owns the presence).
         rememberedMeeting = meeting
-        if changed {
-            if manualMode != nil {
-                // Focus owns the presence; no apply runs now — but writes of
-                // the outgoing meeting must still die.
-                bumpSlackStatusTransitionGeneration()
-            } else if meeting == nil && winningCallClient == nil {
-                // fix review finding 4: transition to IDLE — the reset of the
-                // pause/override indicators must NOT precede `applyIdle()`:
-                // a detected manual override (pause) or a real overwrite
-                // (restore) must still be honored while going idle. Only the
-                // generation bumps here; `applyIdle` performs the full reset
-                // at its end.
-                bumpSlackStatusTransitionGeneration()
-            } else {
-                // A new non-idle presence wins: the pause does not leak into
-                // its first write — full reset, as before.
-                resetSlackSyncForTransition()
-            }
-        }
         guard manualMode == nil else { return }
         applyWinningPresence()
     }
@@ -515,17 +605,46 @@ final class DefaultPresenceCoordinator: PresenceCoordinating {
     }
 
     private func applyWinningPresence() {
+        let previous = currentPresence
+        let winner: PresenceState
         if let client = winningCallClient {
-            currentPresence = .activeCall(client)
-            applyActiveCall(client)
+            winner = .activeCall(client)
         } else if let manualMode {
-            currentPresence = .manualFocus(manualMode)
-            applyManualFocus(manualMode)
+            winner = .manualFocus(manualMode)
         } else if let rememberedMeeting {
-            currentPresence = .calendarMeeting(rememberedMeeting)
-            applyCalendarMeeting(rememberedMeeting)
+            winner = .calendarMeeting(rememberedMeeting)
         } else {
-            currentPresence = .idle
+            winner = .idle
+        }
+        currentPresence = winner
+        let wasIdle = previous == .idle
+        let isIdle = winner == .idle
+        if wasIdle != isIdle, !isIdle {
+            // round-2 R1: STREAK START (idle→presence). The flags were already
+            // reset when the previous streak ended (applyIdle); the reset here
+            // guarantees a clean pipeline even for a first-ever presence.
+            resetSlackSyncForTransition()
+        } else if previous != winner {
+            // round-2 R1b/R4: within-streak change — the winning presence
+            // CHANGED (different meeting, call↔calendar, focus taking over)
+            // but we never left the non-idle streak. Pending writes of the
+            // outgoing presence die; the streak's capture, write record and
+            // pause indicator survive (the streak-start snapshot is what gets
+            // restored at real rest). A FULL reset happens ONLY at streak
+            // boundaries — never on a meeting-ID change under the same
+            // winning call (round-2 R4).
+            bumpSlackStatusTransitionGeneration()
+        }
+        switch winner {
+        case .activeCall(let client):
+            applyActiveCall(client)
+        case .manualFocus(let mode):
+            applyManualFocus(mode)
+        case .calendarMeeting(let meeting):
+            applyCalendarMeeting(meeting)
+        case .idle:
+            // Real rest (or a repeat idle apply): consume the streak's
+            // indicators — restore once, then reset.
             applyIdle()
         }
     }
@@ -543,12 +662,15 @@ final class DefaultPresenceCoordinator: PresenceCoordinating {
                 )
                 warnIfEmojiNotInWorkspace(resolved.emoji)
                 let expiration = Int(now().addingTimeInterval(4 * 3600).timeIntervalSince1970)
-                overwriteSlackStatus { [weak self] in
+                // round-2 R2: the write reports when its SET settles — the
+                // pipeline marks it real only then.
+                overwriteSlackStatus { [weak self] done in
                     self?.slackService.setStatus(
                         text: settings.sanitizedStatusMessage,
                         expirationTimestamp: expiration,
                         taskEmoji: resolved.emoji,
-                        fallbackEmoji: self?.slackService.savedStatusEmoji()
+                        fallbackEmoji: self?.slackService.savedStatusEmoji(),
+                        completion: { _ in done() }
                     )
                 }
             } else {
@@ -583,26 +705,10 @@ final class DefaultPresenceCoordinator: PresenceCoordinating {
             // only the DND side of the presence is released below.
             callEmojiLogger.info("Slack status left untouched at presence end: the user set a manual status mid-presence")
         } else if didWriteStatusForPresence {
-            // slack-clear-fallback: every non-mismatch failure path inside
-            // SlackService.restoreSavedStatus already falls back to
-            // clearStatus() (and emits slack.clear:requested). Deliberately
-            // NO second clearStatus() here — a "bad" outcome means the status
-            // was intentionally kept (manual change) or nothing is settable
-            // (no token). The completion only mirrors the outcome into the
-            // CallDetection log stream the owner triages.
-            slackService.restoreSavedStatus { [weak self] outcome in
-                guard let self else { return }
-                switch outcome {
-                case .restored:
-                    self.callEmojiLogger.info("Slack status restored after presence end")
-                case .clearedAsFallback:
-                    self.callEmojiLogger.warning("Slack call status cleared after failed restore")
-                case .keptManualStatus:
-                    self.callEmojiLogger.info("Slack status kept after presence end: changed manually mid-presence")
-                case .unavailable:
-                    self.callEmojiLogger.error("Slack status not cleared after presence end: no token")
-                }
-            }
+            // round-2 R1b: the streak's single restore point — the
+            // STREAK-START snapshot (the user's original status), never an
+            // intermediate presence's status.
+            restoreStreakSnapshotAtRest()
         } else if didOverrideStatusForPresence {
             // fix review finding 1: the presence ended while its first capture
             // was still pending — no snapshot was captured and no overwrite
@@ -613,8 +719,32 @@ final class DefaultPresenceCoordinator: PresenceCoordinating {
         } else {
             slackService.clearStatus()
         }
+        // round-2 R1a: the streak is over — a capture still in flight must be
+        // discarded when its response lands (generation at request time, not
+        // only "no newer capture started").
+        slackService.invalidatePendingStatusCaptures()
         resetSlackSyncForTransition()
         releaseOwnedDND()
+    }
+
+    /// round-2 R1b/R2: the single restore of a streak — at real rest (or as
+    /// the repair when a streak's write settles after the streak ended).
+    /// Restores the streak-START snapshot; every non-mismatch failure path
+    /// falls back to `clearStatus()` inside SlackService.
+    private func restoreStreakSnapshotAtRest() {
+        slackService.restoreSavedStatus { [weak self] outcome in
+            guard let self else { return }
+            switch outcome {
+            case .restored:
+                self.callEmojiLogger.info("Slack status restored after presence end")
+            case .clearedAsFallback:
+                self.callEmojiLogger.warning("Slack call status cleared after failed restore")
+            case .keptManualStatus:
+                self.callEmojiLogger.info("Slack status kept after presence end: changed manually mid-presence")
+            case .unavailable:
+                self.callEmojiLogger.error("Slack status not cleared after presence end: no token")
+            }
+        }
     }
 
     private func applyManualFocus(_ mode: FocusMode) {
@@ -653,12 +783,15 @@ final class DefaultPresenceCoordinator: PresenceCoordinating {
             let eventEmoji = calendarSettings.useEventEmojisForStatus && !extractedEmojis.isEmpty
                 ? EmojiExtractor.shared.concatenate(emojis: extractedEmojis)
                 : nil
-            overwriteSlackStatus { [weak self] in
+            // round-2 R2: the write reports when its SET settles — the
+            // pipeline marks it real only then.
+            overwriteSlackStatus { [weak self] done in
                 self?.slackService.setStatus(
                     text: text,
                     expirationTimestamp: Int(meeting.endTime.timeIntervalSince1970),
                     taskEmoji: eventEmoji,
-                    fallbackEmoji: nil
+                    fallbackEmoji: nil,
+                    completion: { _ in done() }
                 )
             }
         } else {
