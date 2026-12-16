@@ -863,6 +863,15 @@ final class DNDReliabilityTests {
         }
         gate.releaseAll()
         _ = await waitUntil { false } // drain ticks — T2 exits the loop
+
+        // round-4 R6 (P3): repeat the attempt-1 count at the END — T2's full
+        // retry run (attempts 1→3, verification never passing) must never
+        // have double-scheduled another attempt-1.
+        let finalAttemptOneCount = service.eventHistory.filter { event in
+            if case .deactivationRetryScheduled(attempt: 1, _) = event { return true }
+            return false
+        }.count
+        #expect(finalAttemptOneCount == 1)
     }
 }
 

@@ -484,24 +484,33 @@ final class CallPresenceCoordinatorTests {
     // MARK: 6.1 — live status confirmed: re-apply and restore on end
 
     @Test func confirmedLiveStatusReappliesAndRestoresOnEnd() {
-        let slack = RecordingSlackService() // confirmLiveResult = true
+        let slack = RecordingSlackService()
         let coordinator = makeCoordinator(slack: slack, settings: CallDetectionSettings(uncorroboratedBrowserCapture: .call))
 
         coordinator.callStarted(chrome)
         #expect(slack.statuses.count == 1)
 
+        // round-4: the confirmation (live-vs-reference GET) runs INSIDE the
+        // service's queued apply op — the coordinator just re-registers the
+        // desired write. The no-write-on-manual-change half of this contract
+        // is covered by SlackStatusRestoreTests with the real service.
         coordinator.reapplyActivePresence()
-        #expect(slack.confirmLiveCalls == 1)
         #expect(slack.statuses.count == 2)
 
         coordinator.callEnded()
         #expect(slack.allWrites.last == .restore)
     }
 
-    // MARK: 6.2 — manual override pauses sync: no re-apply, no restore
+    // MARK: 6.2 — manual override pauses sync inside the service's queue
 
     @Test func manualOverrideDetectedPausesSyncUntilNextTransition() {
-        let slack = RecordingSlackService(confirmLiveResult: false)
+        // round-4: the pause lives in the service's serialized pipeline (the
+        // apply op's confirmation mismatch → pausedStreak) — the coordinator
+        // keeps forwarding every apply and the rest, and NEVER falls back to
+        // clearStatus on its own. The paused streak's traffic suppression is
+        // covered by SlackStatusRestoreTests (real service: manual override
+        // → no re-apply write, no restore, no clear at rest).
+        let slack = RecordingSlackService()
         let dnd = RecordingDNDService()
         let coordinator = makeCoordinator(slack: slack, dnd: dnd, settings: CallDetectionSettings(uncorroboratedBrowserCapture: .call))
 
@@ -510,16 +519,13 @@ final class CallPresenceCoordinatorTests {
         #expect(dnd.writes == [.activate])
 
         coordinator.reapplyActivePresence()
-        #expect(slack.confirmLiveCalls == 1)
-        #expect(slack.statuses.count == 1) // re-apply suppressed
+        #expect(slack.statuses.count == 2) // forwarded — the queue decides internally
 
-        // fix-presence-slack-state-loss task 4: going idle with a detected
-        // manual override performs ZERO profile writes — the user's status is
-        // neither cleared nor restored — while releaseOwnedDND() still runs.
-        let writesBeforeEnd = slack.allWrites
+        // Rest forwards the RESTORE request (the queue discards it for the
+        // paused streak) — the coordinator never clears on its own behalf.
         coordinator.callEnded()
-        #expect(!slack.allWrites.contains(.restore)) // never clobbers the manual status
-        #expect(slack.allWrites == writesBeforeEnd) // and clearStatus() never runs either
+        #expect(slack.allWrites.last == .restore)
+        #expect(!slack.allWrites.contains(.clearStatus))
         #expect(dnd.writes == [.activate, .deactivate]) // releaseOwnedDND() still executes
     }
 
@@ -721,37 +727,20 @@ private final class RecordingSlackService: PresenceSlackServicing {
     /// slack-clear-fallback: what the fake's restoreSavedStatus reports.
     var restoreOutcome: SlackStatusRestoreOutcome = .restored
     private let acceptsDNDRequests: Bool
-    private let confirmLiveResult: SlackStatusLiveness
     private(set) var allWrites: [Write] = []
     private(set) var statuses: [Status] = []
     private(set) var dndWrites: [DNDWrite] = []
-    private(set) var confirmLiveCalls = 0
     private(set) var syncClearCalls = 0
 
-    init(acceptsDNDRequests: Bool = true, confirmLiveResult: Bool = true) {
+    init(acceptsDNDRequests: Bool = true) {
         self.acceptsDNDRequests = acceptsDNDRequests
-        // round-2 R2: tri-state liveness — `false` historically meant "the
-        // user changed it manually", which is `.changedManually`, never
-        // `.unverified`.
-        self.confirmLiveResult = confirmLiveResult ? .live : .changedManually
     }
 
     func savedStatusEmoji() -> String { ":saved:" }
 
-    /// fix-presence-slack-state-loss: the protocol default is gone — answer
-    /// the capture synchronously so the chained first write still runs.
-    func saveCurrentStatus(completion: ((SlackStatusSnapshot?) -> Void)?) {
-        completion?(nil)
-    }
-
     func restoreSavedStatus(completion: ((SlackStatusRestoreOutcome) -> Void)?) {
         allWrites.append(.restore)
         completion?(restoreOutcome)
-    }
-
-    func confirmFocallyStatusStillLive(completion: @escaping (SlackStatusLiveness) -> Void) {
-        confirmLiveCalls += 1
-        completion(confirmLiveResult)
     }
 
     @discardableResult

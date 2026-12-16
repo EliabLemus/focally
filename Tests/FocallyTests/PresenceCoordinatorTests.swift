@@ -89,7 +89,10 @@ struct PresenceCoordinatorTests {
         coordinator.manualFocusEnded()
 
         #expect(coordinator.currentPresence == .idle)
-        #expect(slack.allWrites.last == .clearStatus)
+        // round-4 R1b: focus's SET registered in the queue, so rest asks the
+        // service to RESTORE (the queue captures the original first) — the
+        // old direct write left rest with a blind clearStatus.
+        #expect(slack.allWrites.last == .restore)
     }
 
     @Test func testCalendarEndWhileManualFocusActiveOnlyClearsRememberedMeeting() {
@@ -391,6 +394,7 @@ private final class RecordingSlackService: PresenceSlackServicing {
     enum Write: Equatable {
         case status(Status)
         case clearStatus
+        case restore
         case enableDND(Int)
         case disableDND
     }
@@ -413,10 +417,11 @@ private final class RecordingSlackService: PresenceSlackServicing {
 
     func savedStatusEmoji() -> String { ":saved:" }
 
-    /// fix-presence-slack-state-loss: the protocol default is gone — answer
-    /// the capture synchronously so the chained first write still runs.
-    func saveCurrentStatus(completion: ((SlackStatusSnapshot?) -> Void)?) {
-        completion?(nil)
+    /// round-4: rest goes through the restore request — the queue's real
+    /// decision (restore/clear/keep) is covered by the SlackService tests.
+    func restoreSavedStatus(completion: ((SlackStatusRestoreOutcome) -> Void)?) {
+        allWrites.append(.restore)
+        completion?(.restored)
     }
 
     func setStatus(text: String, expirationTimestamp: Int, taskEmoji: String?, fallbackEmoji: String?) {
