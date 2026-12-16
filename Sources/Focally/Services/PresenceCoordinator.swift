@@ -80,6 +80,11 @@ protocol PresenceSlackServicing: AnyObject {
     /// service's serialized pipeline discards every op the old streak still
     /// has queued, at dequeue.
     func beginStatusStreak()
+    /// round-5 P1-4: invalidates the pending desired status write at a
+    /// winner change — the new winner may never call setStatus (e.g. a call
+    /// with callStatusEnabled=false), and the outgoing winner's write must
+    /// not land after it lost the winner slot.
+    func retirePendingStatusWrite()
     /// slack-clear-fallback: restore reports what actually happened — the
     /// whole rest decision (restore / fallback clear / manual-change keep /
     /// leave-untouched) lives INSIDE the queued op, never here.
@@ -96,6 +101,8 @@ extension PresenceSlackServicing {
     /// round-4: fakes don't track streaks — the no-op keeps the queue-less
     /// doubles compiling (the real service owns the serialized pipeline).
     func beginStatusStreak() {}
+    /// round-5 P1-4: fakes don't queue desired writes — no-op default.
+    func retirePendingStatusWrite() {}
     func restoreSavedStatus(completion: ((SlackStatusRestoreOutcome) -> Void)?) { completion?(.restored) }
     func clearStatusSynchronously(timeoutSeconds: TimeInterval) -> Bool { false }
 }
@@ -454,10 +461,17 @@ final class DefaultPresenceCoordinator: PresenceCoordinating {
             slackService.beginStatusStreak()
             slackStatusWriteRequested = false
         }
-        // Within-streak winner change: nothing to cancel — the queue's
-        // desired-write slot is replaced by the new winner's setStatus, and
-        // the stale op no-ops at its own dequeue validation (round-2
-        // R1b/R4, round-3 R1b — all by construction now).
+        // Within-streak winner change: the queue's desired-write slot is
+        // replaced by the new winner's setStatus, and the stale op no-ops at
+        // its own dequeue validation (round-2 R1b/R4, round-3 R1b — all by
+        // construction now). round-5 P1-4: a winner that never calls setStatus
+        // (callStatusEnabled=false) must not leave the OUTGOING winner's write
+        // live either — retire it at the change, not only in setStatus. The
+        // idle transition is excluded: applyIdle's restore/clear already
+        // retire, and a streak start retires in beginStatusStreak.
+        if previous != winner, winner != .idle {
+            slackService.retirePendingStatusWrite()
+        }
         switch winner {
         case .activeCall(let client):
             applyActiveCall(client)

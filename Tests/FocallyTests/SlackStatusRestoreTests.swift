@@ -1381,6 +1381,212 @@ final class SlackStatusRestoreTests {
         #expect(heldTransport.slack.profileSetCalls().count == setsBeforeTransition)
     }
 
+    // MARK: round-5 — final P1 residuals on the serialized queue
+
+    @Test func replacedSetStatusFiresItsCompletionExactlyOnce() async {
+        // round-5 P1-1: B replaces A while A's apply waits on its capture. A's
+        // completion must fire EXACTLY ONCE with the discard result, and B's
+        // must fire with the real outcome — with IDENTICAL profiles the old
+        // content-equality check let A's op consume B's request, so B's
+        // awaiter (runSlackTest et al.) hung in .working forever.
+        let heldTransport = HeldGetTransport()
+        let service = SlackService(
+            tokenForTesting: "xoxp-test",
+            enabled: true,
+            enabledDefaults: defaults,
+            requestPerformer: { heldTransport.perform($0, completion: $1) }
+        )
+        var aResults: [Result<Void, Error>] = []
+        var bResults: [Result<Void, Error>] = []
+
+        // A's apply op starts and waits on its capture fetch (GET #0, held).
+        // Coordinator streaks capture-first; the legacy direct API (streak 0)
+        // writes SET-direct, so open a streak to exercise the capture race.
+        service.beginStatusStreak()
+        service.setStatus(text: "Same status", expirationTimestamp: 2_000_000) { aResults.append($0) }
+        let aCaptureIssued = await waitUntil { heldTransport.held.count == 1 }
+        #expect(aCaptureIssued)
+
+        // B replaces A with the IDENTICAL profile (the worst old-code case:
+        // content equality could not tell the two registrations apart).
+        service.setStatus(text: "Same status", expirationTimestamp: 2_000_000) { bResults.append($0) }
+
+        // A's capture responds — A's op must no-op (identity mismatch); B's
+        // queued op issues the SET and settles.
+        heldTransport.release(0, profile: [
+            "status_text": "Lunch", "status_emoji": ":hamburger:", "status_expiration": 1_700_000_000
+        ])
+        let bLanded = await waitUntil { !heldTransport.slack.profileSetCalls().isEmpty }
+        #expect(bLanded)
+        let bothCompleted = await waitUntil { aResults.count == 1 && bResults.count == 1 }
+        #expect(bothCompleted)
+
+        #expect(aResults.count == 1) // exactly once — not zero (dropped), not more
+        if case .failure = aResults[0] {} else {
+            Issue.record("A's replaced write must complete with the discard result (failure)")
+        }
+        #expect(bResults.count == 1) // B's awaiter never hangs
+        if case .success = bResults[0] {} else {
+            Issue.record("B's write must succeed")
+        }
+        #expect(heldTransport.slack.profileSetCalls().count == 1) // one SET — B's request, not A's
+    }
+
+    @Test func repairClearOfSupersededStreakRunsBeforeNewStreakCapture() async {
+        // round-5 P1-2: A is restoring, both of its profile fetches fail, and
+        // A's repair clear is enqueued (front); B's streak begins BEFORE the
+        // clear dequeues. The clear validates against writeOwnerStreak — A is
+        // still the last CONFIRMED owner — so it must RUN (not be discarded by
+        // the current-streak check) and wipe A's pinned status BEFORE B's
+        // capture, which must never save "Planning" as the user's original.
+        let heldTransport = HeldGetTransport()
+        let service = SlackService(
+            tokenForTesting: "xoxp-test",
+            enabled: true,
+            enabledDefaults: defaults,
+            requestPerformer: { heldTransport.perform($0, completion: $1) },
+            clearStatusRetryDelay: { _ in }
+        )
+        let coordinator = DefaultPresenceCoordinator(
+            slackService: service,
+            dndService: SlackRestoreDNDStub()
+        )
+        coordinator.calendarSettingsUpdated(SlackCalendarSettings(
+            showCalendarInSlack: true, titleDisplay: .showFullTitle,
+            useEventEmojisForStatus: false, activateDNDForVideoCalls: false
+        ))
+        await waitUntil { false } // drain: the idle clear settles (baseline)
+        let setsAfterSettingsUpdate = heldTransport.slack.profileSetCalls().count
+
+        // Streak A: capture "Lunch" (GET #0) → write "Planning".
+        coordinator.calendarMeetingUpdated(makeMeeting(title: "Planning"))
+        let aCaptureIssued = await waitUntil { heldTransport.held.count == 1 }
+        #expect(aCaptureIssued)
+        heldTransport.release(0, profile: [
+            "status_text": "Lunch", "status_emoji": ":hamburger:", "status_expiration": 1_700_000_000
+        ])
+        let aWrote = await waitUntil { heldTransport.slack.profileSetCalls().count > setsAfterSettingsUpdate }
+        #expect(aWrote)
+        await waitUntil { false } // drain: the SET settles (A owns the profile)
+        let planningPayload = heldTransport.slack.profilePayload(of: heldTransport.slack.profileSetCalls().last!)
+        #expect(planningPayload["status_text"] == "Planning")
+
+        // A ends: the restore fetch (GET #1) fails; the retry (GET #2) issues.
+        coordinator.calendarMeetingUpdated(nil)
+        let restoreFetchIssued = await waitUntil { heldTransport.held.count == 2 }
+        #expect(restoreFetchIssued)
+        heldTransport.releaseFailure(1)
+        let retryFetchIssued = await waitUntil { heldTransport.held.count == 3 }
+        #expect(retryFetchIssued)
+
+        // B's streak begins BEFORE the retry responds — the restore op still
+        // holds the pipeline slot, so the repair clear has not dequeued yet.
+        coordinator.calendarMeetingUpdated(makeMeeting(id: "b", title: "Standup"))
+
+        // The retry fails too → A's repair clear is enqueued (front). It must
+        // run even though B's streak is current: A is still the confirmed
+        // owner, and the wipe must land BEFORE B's capture (GET #3).
+        heldTransport.releaseFailure(2)
+        let repairClearLanded = await waitUntil {
+            heldTransport.slack.profileSetCalls().dropFirst(setsAfterSettingsUpdate + 1).contains {
+                heldTransport.slack.profilePayload(of: $0)["status_text"] == ""
+            }
+        }
+        #expect(repairClearLanded)
+
+        // B's capture runs only after the repair clear settled — it observes
+        // the WIPED profile, so B's saved original is the clean user status,
+        // never A's leftover "Planning".
+        let bCaptureIssued = await waitUntil { heldTransport.held.count == 4 }
+        #expect(bCaptureIssued)
+        heldTransport.release(3, profile: [
+            "status_text": "", "status_emoji": "", "status_expiration": 0
+        ])
+        let bWrote = await waitUntil {
+            heldTransport.slack.profileSetCalls().contains {
+                heldTransport.slack.profilePayload(of: $0)["status_text"] == "Standup"
+            }
+        }
+        #expect(bWrote)
+        await waitUntil { false } // drain: B's SET settles
+
+        // B ends: the restore fetch observes B's live write and restores B's
+        // captured original (the clean profile) — "Planning" is never written
+        // back as anyone's original.
+        let standupPayload = heldTransport.slack.profilePayload(of: heldTransport.slack.profileSetCalls().last!)
+        coordinator.calendarMeetingUpdated(nil)
+        let bRestoreFetchIssued = await waitUntil { heldTransport.held.count == 5 }
+        #expect(bRestoreFetchIssued)
+        heldTransport.release(4, profile: standupPayload)
+        let bRestored = await waitUntil {
+            guard let last = heldTransport.slack.profileSetCalls().last else { return false }
+            return heldTransport.slack.profileSetCalls().count > setsAfterSettingsUpdate + 3
+                && heldTransport.slack.profilePayload(of: last)["status_text"] == ""
+        }
+        #expect(bRestored)
+        let planningWrites = heldTransport.slack.profileSetCalls().filter {
+            heldTransport.slack.profilePayload(of: $0)["status_text"] == "Planning"
+        }
+        #expect(planningWrites.count == 1)
+    }
+
+    @Test func winnerChangeWithoutSetStatusRetiresPendingWrite() async {
+        // round-5 P1-4: manual focus's write is pending (its capture is in
+        // flight) when a call takes the winner slot with callStatusEnabled
+        // disabled — the call never calls setStatus. The winner change must
+        // invalidate the desired write: when the focus's GET responds, "Deep
+        // work" must NOT be published by a presence that already lost.
+        let heldTransport = HeldGetTransport()
+        let service = SlackService(
+            tokenForTesting: "xoxp-test",
+            enabled: true,
+            enabledDefaults: defaults,
+            requestPerformer: { heldTransport.perform($0, completion: $1) }
+        )
+        let coordinator = DefaultPresenceCoordinator(
+            slackService: service,
+            dndService: SlackRestoreDNDStub(),
+            callSettingsProvider: {
+                CallDetectionSettings(
+                    callStatusEnabled: false,
+                    callStatusMessage: "In a call",
+                    enableDNDDuringCalls: false,
+                    pauseFocusDuringCalls: false,
+                    uncorroboratedBrowserCapture: .call
+                )
+            }
+        )
+        let zoom = CallClient(bundlePrefix: "us.zoom.xos", displayName: "Zoom", emoji: ":zoom:")
+
+        // Focus starts: its write queues behind the streak's capture (GET #0,
+        // held) — nothing is written yet.
+        coordinator.manualFocusStarted(mode: makeFocusMode(status: "Deep work"))
+        let focusCaptureIssued = await waitUntil { heldTransport.held.count == 1 }
+        #expect(focusCaptureIssued)
+        #expect(heldTransport.slack.profileSetCalls().isEmpty)
+
+        // The call wins the slot; callStatusEnabled=false → NO setStatus for
+        // the new winner. The old code left the focus's desired write live.
+        coordinator.callStarted(zoom)
+        await waitUntil { false } // drain ticks
+
+        // The focus's capture responds — the retired write must NOT publish.
+        heldTransport.release(0, profile: [
+            "status_text": "Lunch", "status_emoji": ":hamburger:", "status_expiration": 1_700_000_000
+        ])
+        await waitUntil { false } // drain ticks
+        #expect(heldTransport.slack.profileSetCalls().isEmpty) // "Deep work" never lands
+
+        // The call ends → focus wins again → its (fresh) write lands.
+        coordinator.callEnded()
+        let focusWrote = await waitUntil {
+            heldTransport.slack.profileSetCalls().contains {
+                heldTransport.slack.profilePayload(of: $0)["status_text"] == "Deep work"
+            }
+        }
+        #expect(focusWrote)
+    }
+
     // MARK: helpers
 
     private func makeMeeting(id: String = "meeting", title: String = "Planning") -> CalendarMeeting {
