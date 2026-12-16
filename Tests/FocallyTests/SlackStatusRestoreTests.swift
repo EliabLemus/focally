@@ -144,7 +144,7 @@ final class SlackStatusRestoreTests {
     @Test func setStatusSendsTruncatedTextAndBackupExpiration() async {
         let fixedNow = Date(timeIntervalSince1970: 1_000_000)
         let service = makeService(now: { fixedNow })
-        service.saveCurrentStatus() // no snapshot → restore no-ops later, irrelevant here
+        service.saveCurrentStatus { _ in } // no snapshot → restore no-ops later, irrelevant here
 
         await service.setStatusForTest(
             text: String(repeating: "x", count: 120),
@@ -317,7 +317,104 @@ final class SlackStatusRestoreTests {
         #expect(payload["status_text"] == "")
     }
 
+    // MARK: fix-presence-slack-state-loss — first write chains to the protocol capture
+
+    @Test func firstStatusWriteWaitsForProtocolFetchAndDiscardsWhenPresenceEnds() async {
+        // Task 3: with the REAL SlackService behind `PresenceSlackServicing`
+        // (the empty protocol default that silently skipped the capture is
+        // gone), the FIRST status write of a presence (1) is not issued until
+        // the capture fetch's completion arrives, and (2) is discarded when
+        // the presence ended before that completion.
+        let transport = FakeSlackTransport()
+        transport.setCurrentProfile(["ok": true, "profile": [
+            "status_text": "Lunch", "status_emoji": ":hamburger:", "status_expiration": 1_700_000_000
+        ]])
+        var heldProfileGets: [(Data?, URLResponse?, Error?) -> Void] = []
+        let service = SlackService(
+            tokenForTesting: "xoxp-test",
+            enabled: true,
+            enabledDefaults: defaults,
+            requestPerformer: { request, completion in
+                // Fetch retrasado: users.profile.get completions are held
+                // until the test releases them.
+                if (request.url?.path ?? "").contains("users.profile.get") {
+                    heldProfileGets.append(completion)
+                } else {
+                    transport.perform(request, completion: completion)
+                }
+            }
+        )
+        let coordinator = DefaultPresenceCoordinator(
+            slackService: service, // the real service behind the protocol
+            dndService: SlackRestoreDNDStub()
+        )
+
+        // --- Order: capture first, write only after its completion. ---
+        coordinator.calendarSettingsUpdated(SlackCalendarSettings(
+            showCalendarInSlack: true, titleDisplay: .showFullTitle,
+            useEventEmojisForStatus: false, activateDNDForVideoCalls: false
+        ))
+        // The settings update alone runs an idle transition → clearStatus
+        // (pre-existing semantics) — baseline the write count after it.
+        let setsAfterSettingsUpdate = transport.profileSetCalls().count
+        coordinator.calendarMeetingUpdated(makeMeeting(title: "Planning"))
+
+        #expect(heldProfileGets.count == 1) // the capture fetch ran via the protocol
+        #expect(transport.profileSetCalls().count == setsAfterSettingsUpdate) // the write must NOT race the fetch
+
+        heldProfileGets[0](Self.profileGetPayloadData, Self.okResponse, nil)
+        let wrote = await waitUntil { transport.profileSetCalls().count > setsAfterSettingsUpdate }
+        #expect(wrote) // the write runs only once the completion arrives
+        #expect(transport.profilePayload(of: transport.profileSetCalls().last!)["status_text"] == "Planning")
+
+        // --- Discard: the presence ended before the completion arrived. ---
+        coordinator.calendarMeetingUpdated(makeMeeting(id: "second", title: "Standup"))
+        #expect(heldProfileGets.count == 2) // a new capture for the new presence
+        let setsBeforeEnd = transport.profileSetCalls().count
+        coordinator.calendarMeetingUpdated(nil) // presence ends while the fetch is still held
+        // Idle without a snapshot → the clear fallback fires. (Inlined — the
+        // shared helper reads the class-level transport, shadowed here.)
+        let clearedAsFallback = await waitUntil { [transport] in
+            guard let last = transport.profileSetCalls().last else { return false }
+            return transport.profilePayload(of: last)["status_text"] == ""
+        }
+        #expect(clearedAsFallback)
+
+        heldProfileGets[1](Self.profileGetPayloadData, Self.okResponse, nil) // stale completion lands
+        await waitUntil { false } // drain ticks
+
+        // The stale write is discarded: the only NEW writes are the first
+        // presence's write and the idle clear — "Standup" never lands.
+        #expect(transport.profileSetCalls().count == setsBeforeEnd + 1)
+        #expect(transport.profilePayload(of: transport.profileSetCalls().last!)["status_text"] == "")
+        #expect(!transport.profileSetCalls().contains { transport.profilePayload(of: $0)["status_text"] == "Standup" })
+    }
+
     // MARK: helpers
+
+    private func makeMeeting(id: String = "meeting", title: String = "Planning") -> CalendarMeeting {
+        CalendarMeeting(
+            id: id,
+            title: title,
+            startTime: Date().addingTimeInterval(-300),
+            endTime: Date().addingTimeInterval(3_600),
+            isAllDay: false,
+            hasVideoCall: false
+        )
+    }
+
+    private static let profileGetURL = URL(string: "https://slack.com/api/users.profile.get")!
+
+    private static var profileGetPayloadData: Data {
+        let json: [String: Any] = ["ok": true, "profile": [
+            "status_text": "Lunch", "status_emoji": ":hamburger:", "status_expiration": 1_700_000_000
+        ]]
+        return (try? JSONSerialization.data(withJSONObject: json)) ?? Data()
+    }
+
+    private static var okResponse: HTTPURLResponse {
+        HTTPURLResponse(url: profileGetURL, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
+    }
 
     private func saveAndWait(_ service: SlackService) async -> SlackService.SlackStatusSnapshot? {
         await withCheckedContinuation { continuation in
@@ -356,4 +453,13 @@ extension SlackService {
             }
         }
     }
+}
+
+/// fix-presence-slack-state-loss: minimal DND double for driving the real
+/// SlackService through `DefaultPresenceCoordinator`'s protocol seam.
+@MainActor
+private final class SlackRestoreDNDStub: PresenceDNDServicing {
+    var isDNDActive = false
+    func activateDND() { isDNDActive = true }
+    func deactivateDND() { isDNDActive = false }
 }

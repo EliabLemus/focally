@@ -66,6 +66,10 @@ extension PresenceCoordinating {
     func callDetectionCleanupOnTerminate() {}
 }
 
+/// fix-presence-slack-state-loss: module alias — the snapshot type lives
+/// nested in `SlackService`; the alias keeps the protocol signature short.
+typealias SlackStatusSnapshot = SlackService.SlackStatusSnapshot
+
 @MainActor
 protocol PresenceSlackServicing: AnyObject {
     var isEnabled: Bool { get }
@@ -77,7 +81,10 @@ protocol PresenceSlackServicing: AnyObject {
     func requestSlackDNDSnooze(minutes: Int) -> Bool
     func disableSlackDND()
     // slack-presence-sync 6.1/6.2 — status restore & manual-override pause.
-    func saveCurrentStatus()
+    /// fix-presence-slack-state-loss: the pre-overwrite capture goes through
+    /// this requirement. There is deliberately NO default implementation —
+    /// an empty default is exactly how the pre-fetch silently never ran.
+    func saveCurrentStatus(completion: ((SlackStatusSnapshot?) -> Void)?)
     /// slack-clear-fallback: restore reports what actually happened. Every
     /// non-mismatch failure path falls back to `clearStatus()` inside the
     /// service — callers never need to clear again on a failed restore.
@@ -109,7 +116,6 @@ extension PresenceSlackServicing {
     /// Default for test fakes: no workspace emoji list loaded, so the
     /// unknown-shortcode warning (TASK-058) is silently skipped.
     var workspaceEmojiCodes: [String] { [] }
-    func saveCurrentStatus() {}
     func restoreSavedStatus(completion: ((SlackStatusRestoreOutcome) -> Void)?) { completion?(.restored) }
     func confirmFocallyStatusStillLive(completion: @escaping (Bool) -> Void) { completion(true) }
     func clearStatusSynchronously(timeoutSeconds: TimeInterval) -> Bool { false }
@@ -233,9 +239,14 @@ final class DefaultPresenceCoordinator: PresenceCoordinating {
     /// clear) when this presence ends.
     private var didOverrideStatusForPresence = false
     private var slackStatusSyncPausedForPresence = false
+    /// fix-presence-slack-state-loss: bumped on every presence transition. A
+    /// first write whose capture completion arrives after the presence ended
+    /// or changed (generation moved) is discarded.
+    private var slackStatusTransitionGeneration = 0
     private func resetSlackSyncForTransition() {
         didOverrideStatusForPresence = false
         slackStatusSyncPausedForPresence = false
+        slackStatusTransitionGeneration += 1
     }
     /// 6.2: Slack status sync paused (manual override detected) until the next
     /// presence transition.
@@ -248,6 +259,10 @@ final class DefaultPresenceCoordinator: PresenceCoordinating {
     /// this presence; on re-applies, overwrites only while Focally's status is
     /// still live on the profile — a manual change pauses sync until the next
     /// transition.
+    /// fix-presence-slack-state-loss: the FIRST write chains to the capture's
+    /// completion — it must not race the fetch. If the presence ended or
+    /// changed (generation moved) or the sync paused before the completion
+    /// arrives, the write is discarded without a visible error.
     private func overwriteSlackStatus(_ write: @escaping () -> Void) {
         guard !slackStatusSyncPausedForPresence else { return }
         if didOverrideStatusForPresence {
@@ -257,8 +272,13 @@ final class DefaultPresenceCoordinator: PresenceCoordinating {
             }
         } else {
             didOverrideStatusForPresence = true
-            slackService.saveCurrentStatus()
-            write()
+            let generation = slackStatusTransitionGeneration
+            slackService.saveCurrentStatus { [weak self] _ in
+                guard let self,
+                      self.slackStatusTransitionGeneration == generation,
+                      !self.slackStatusSyncPausedForPresence else { return }
+                write()
+            }
         }
     }
 
@@ -489,7 +509,13 @@ final class DefaultPresenceCoordinator: PresenceCoordinating {
     private func applyIdle() {
         // 6.1: restore (not clear) — but only what Focally overwrote; a manual
         // user status detected mid-presence was never overwritten (6.2).
-        if didOverrideStatusForPresence && !slackStatusSyncPausedForPresence {
+        if slackStatusSyncPausedForPresence {
+            // fix-presence-slack-state-loss: the user set a manual status
+            // mid-presence — it stays untouched. NO profile write at all on
+            // any workspace (neither clearStatus nor restoreSavedStatus);
+            // only the DND side of the presence is released below.
+            callEmojiLogger.info("Slack status left untouched at presence end: the user set a manual status mid-presence")
+        } else if didOverrideStatusForPresence {
             // slack-clear-fallback: every non-mismatch failure path inside
             // SlackService.restoreSavedStatus already falls back to
             // clearStatus() (and emits slack.clear:requested). Deliberately

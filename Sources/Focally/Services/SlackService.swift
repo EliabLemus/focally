@@ -563,7 +563,9 @@ class SlackService {
 
     /// 6.1: fetch and remember the current status before Focally overwrites
     /// it — de TODOS los workspaces (fan-out).
-    func saveCurrentStatus(completion: ((SlackStatusSnapshot?) -> Void)? = nil) {
+    /// fix-presence-slack-state-loss: no `= nil` default — the signature must
+    /// match the `PresenceSlackServicing` requirement exactly.
+    func saveCurrentStatus(completion: ((SlackStatusSnapshot?) -> Void)?) {
         fetchCurrentProfiles { [weak self] fetched in
             guard let self else {
                 completion?(nil)

@@ -454,17 +454,25 @@ final class CallPresenceCoordinatorTests {
 
     @Test func manualOverrideDetectedPausesSyncUntilNextTransition() {
         let slack = RecordingSlackService(confirmLiveResult: false)
-        let coordinator = makeCoordinator(slack: slack, settings: CallDetectionSettings(uncorroboratedBrowserCapture: .call))
+        let dnd = RecordingDNDService()
+        let coordinator = makeCoordinator(slack: slack, dnd: dnd, settings: CallDetectionSettings(uncorroboratedBrowserCapture: .call))
 
         coordinator.callStarted(chrome)
         #expect(slack.statuses.count == 1)
+        #expect(dnd.writes == [.activate])
 
         coordinator.reapplyActivePresence()
         #expect(slack.confirmLiveCalls == 1)
         #expect(slack.statuses.count == 1) // re-apply suppressed
 
+        // fix-presence-slack-state-loss task 4: going idle with a detected
+        // manual override performs ZERO profile writes — the user's status is
+        // neither cleared nor restored — while releaseOwnedDND() still runs.
+        let writesBeforeEnd = slack.allWrites
         coordinator.callEnded()
         #expect(!slack.allWrites.contains(.restore)) // never clobbers the manual status
+        #expect(slack.allWrites == writesBeforeEnd) // and clearStatus() never runs either
+        #expect(dnd.writes == [.activate, .deactivate]) // releaseOwnedDND() still executes
     }
 
     // MARK: slack-clear-fallback — applyIdle stays thin; the service owns the fallback clear
@@ -679,7 +687,11 @@ private final class RecordingSlackService: PresenceSlackServicing {
 
     func savedStatusEmoji() -> String { ":saved:" }
 
-    func saveCurrentStatus() {}
+    /// fix-presence-slack-state-loss: the protocol default is gone — answer
+    /// the capture synchronously so the chained first write still runs.
+    func saveCurrentStatus(completion: ((SlackStatusSnapshot?) -> Void)?) {
+        completion?(nil)
+    }
 
     func restoreSavedStatus(completion: ((SlackStatusRestoreOutcome) -> Void)?) {
         allWrites.append(.restore)
