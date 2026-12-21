@@ -12,7 +12,7 @@ One menu bar app that orchestrates **Do Not Disturb, Slack status, and call pres
 [![Release](https://img.shields.io/github/v/release/EliabLemus/focally)](https://github.com/EliabLemus/focally/releases/latest)
 [![macOS 14+](https://img.shields.io/badge/macOS-14%2B-blue)](https://github.com/EliabLemus/focally)
 [![Swift](https://img.shields.io/badge/Swift-5.9-orange)](https://github.com/EliabLemus/focally)
-[![License](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+[![License](https://img.shields.io/badge/license-MITNC--1.0-blue)](LICENSE)
 
 **Install:** `brew install --cask focally`
 
