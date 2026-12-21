@@ -288,6 +288,7 @@ final class CallPresenceCoordinatorTests {
 
         #expect(slack.allWrites.last == .clearStatus)
         #expect(externalDND.writes.isEmpty) // owned DND only — nothing released
+        #expect(externalDND.syncCleanups == 0) // fix-dnd-ownership-lifecycle: external DND — deactivation never requested
         #expect(coordinator.currentPresence == .activeCall(chrome) || coordinator.currentPresence == .idle)
         #expect(!CallActivityTracker.shared.isCallActive)
 
@@ -297,6 +298,7 @@ final class CallPresenceCoordinatorTests {
         coordinator2.callStarted(chrome)
         coordinator2.callDetectionCleanupOnTerminate()
         #expect(dnd.writes == [.activate, .deactivate])
+        #expect(dnd.syncCleanups == 1)
     }
 
     // MARK: Test 13 — settings read fresh each transition
@@ -430,41 +432,101 @@ final class CallPresenceCoordinatorTests {
 
         coordinator.calendarMeetingUpdated(nil)
         #expect(dnd.writes == [.activate, .deactivate])
+        // fix-dnd-ownership-lifecycle: the ordinary release RETAINS ownership
+        // until the ledger verifies the deactivation externally — then it
+        // clears exactly once and the coordinator mirror follows.
+        #expect(coordinator.ownsSystemDND)
+        #expect(ledger.releases == 0)
+        ledger.completeVerifiedRelease() // the reliability service confirmed DND off
         #expect(ledger.releases == 1)
+        #expect(!coordinator.ownsSystemDND)
+    }
+
+    // MARK: fix-dnd-ownership-lifecycle — quit preserves registered external DND
+
+    @Test func terminateWithRegisteredExternalDNDSkipsSynchronousDeactivation() {
+        let slack = RecordingSlackService()
+        let dnd = RecordingDNDService(isDNDActive: true) // the user's own DND
+        let ledger = FakeDNDOwnershipLedger()
+        let coordinator = makeCoordinator(slack: slack, dnd: dnd, settings: CallDetectionSettings(uncorroboratedBrowserCapture: .call))
+        coordinator.dndOwnershipLedger = ledger
+
+        coordinator.callStarted(chrome)
+        #expect(ledger.externalRegistrations == 1) // registered as the user's
+
+        coordinator.callDetectionCleanupOnTerminate()
+
+        // The REGISTERED ownership is consulted: external DND is not
+        // deactivated on quit, while the blocking Slack clear still runs.
+        #expect(ledger.releases == 0)
+        #expect(dnd.syncCleanups == 0)
+        #expect(dnd.writes.isEmpty)
+        #expect(slack.syncClearCalls == 1)
+    }
+
+    @Test func terminateWithRegisteredOwnedDNDDisablesItAndReleasesOnce() {
+        let dnd = RecordingDNDService()
+        let ledger = FakeDNDOwnershipLedger()
+        let coordinator = makeCoordinator(dnd: dnd, settings: CallDetectionSettings(uncorroboratedBrowserCapture: .call))
+        coordinator.dndOwnershipLedger = ledger
+
+        coordinator.callStarted(chrome)
+        #expect(ledger.ownedRegistrations == 1)
+
+        coordinator.callDetectionCleanupOnTerminate()
+
+        #expect(dnd.syncCleanups == 1)
+        #expect(dnd.writes == [.activate, .deactivate])
+        #expect(ledger.releases == 1)
+        #expect(!coordinator.ownsSystemDND)
     }
 
     // MARK: 6.1 — live status confirmed: re-apply and restore on end
 
     @Test func confirmedLiveStatusReappliesAndRestoresOnEnd() {
-        let slack = RecordingSlackService() // confirmLiveResult = true
+        let slack = RecordingSlackService()
         let coordinator = makeCoordinator(slack: slack, settings: CallDetectionSettings(uncorroboratedBrowserCapture: .call))
 
         coordinator.callStarted(chrome)
         #expect(slack.statuses.count == 1)
 
+        // round-4: the confirmation (live-vs-reference GET) runs INSIDE the
+        // service's queued apply op — the coordinator just re-registers the
+        // desired write. The no-write-on-manual-change half of this contract
+        // is covered by SlackStatusRestoreTests with the real service.
         coordinator.reapplyActivePresence()
-        #expect(slack.confirmLiveCalls == 1)
         #expect(slack.statuses.count == 2)
 
         coordinator.callEnded()
         #expect(slack.allWrites.last == .restore)
     }
 
-    // MARK: 6.2 — manual override pauses sync: no re-apply, no restore
+    // MARK: 6.2 — manual override pauses sync inside the service's queue
 
     @Test func manualOverrideDetectedPausesSyncUntilNextTransition() {
-        let slack = RecordingSlackService(confirmLiveResult: false)
-        let coordinator = makeCoordinator(slack: slack, settings: CallDetectionSettings(uncorroboratedBrowserCapture: .call))
+        // round-4: the pause lives in the service's serialized pipeline (the
+        // apply op's confirmation mismatch → pausedStreak) — the coordinator
+        // keeps forwarding every apply and the rest, and NEVER falls back to
+        // clearStatus on its own. The paused streak's traffic suppression is
+        // covered by SlackStatusRestoreTests (real service: manual override
+        // → no re-apply write, no restore, no clear at rest).
+        let slack = RecordingSlackService()
+        let dnd = RecordingDNDService()
+        let coordinator = makeCoordinator(slack: slack, dnd: dnd, settings: CallDetectionSettings(uncorroboratedBrowserCapture: .call))
 
         coordinator.callStarted(chrome)
         #expect(slack.statuses.count == 1)
+        #expect(dnd.writes == [.activate])
 
         coordinator.reapplyActivePresence()
-        #expect(slack.confirmLiveCalls == 1)
-        #expect(slack.statuses.count == 1) // re-apply suppressed
+        #expect(slack.statuses.count == 2) // forwarded — the queue decides internally
 
+        // Rest forwards the RESTORE request (the queue discards it for the
+        // paused streak) — the coordinator never clears on its own behalf.
         coordinator.callEnded()
-        #expect(!slack.allWrites.contains(.restore)) // never clobbers the manual status
+        #expect(slack.allWrites.last == .restore)
+        #expect(!slack.allWrites.contains(.clearStatus))
+        #expect(dnd.writes == [.activate, .deactivate]) // releaseOwnedDND() still executes
     }
 
     // MARK: slack-clear-fallback — applyIdle stays thin; the service owns the fallback clear
@@ -665,30 +727,20 @@ private final class RecordingSlackService: PresenceSlackServicing {
     /// slack-clear-fallback: what the fake's restoreSavedStatus reports.
     var restoreOutcome: SlackStatusRestoreOutcome = .restored
     private let acceptsDNDRequests: Bool
-    private let confirmLiveResult: Bool
     private(set) var allWrites: [Write] = []
     private(set) var statuses: [Status] = []
     private(set) var dndWrites: [DNDWrite] = []
-    private(set) var confirmLiveCalls = 0
     private(set) var syncClearCalls = 0
 
-    init(acceptsDNDRequests: Bool = true, confirmLiveResult: Bool = true) {
+    init(acceptsDNDRequests: Bool = true) {
         self.acceptsDNDRequests = acceptsDNDRequests
-        self.confirmLiveResult = confirmLiveResult
     }
 
     func savedStatusEmoji() -> String { ":saved:" }
 
-    func saveCurrentStatus() {}
-
     func restoreSavedStatus(completion: ((SlackStatusRestoreOutcome) -> Void)?) {
         allWrites.append(.restore)
         completion?(restoreOutcome)
-    }
-
-    func confirmFocallyStatusStillLive(completion: @escaping (Bool) -> Void) {
-        confirmLiveCalls += 1
-        completion(confirmLiveResult)
     }
 
     @discardableResult
@@ -733,6 +785,8 @@ private final class RecordingDNDService: PresenceDNDServicing {
 
     private(set) var isDNDActive: Bool
     private(set) var writes: [Write] = []
+    /// fix-dnd-ownership-lifecycle: count of synchronous-deactivation requests.
+    private(set) var syncCleanups = 0
     private var ownedByFocally = false
 
     init(isDNDActive: Bool = false) {
@@ -751,6 +805,7 @@ private final class RecordingDNDService: PresenceDNDServicing {
     }
 
     func performSynchronousDeactivationCleanup(timeoutSeconds: TimeInterval) -> Bool {
+        syncCleanups += 1
         guard isDNDActive, ownedByFocally else { return false }
         deactivateDND()
         ownedByFocally = false
@@ -763,9 +818,25 @@ private final class FakeDNDOwnershipLedger: SystemDNDOwnershipLedging {
     private(set) var ownedRegistrations = 0
     private(set) var externalRegistrations = 0
     private(set) var releases = 0
+    /// Terminate-path ownership answer; nil → derived from registrations.
+    var ownedQueryResult: Bool?
+    var onOwnedSystemDNDReleased: (() -> Void)?
+
     func registerOwnedSystemDND() { ownedRegistrations += 1 }
     func registerExternalSystemDND() { externalRegistrations += 1 }
-    func releaseOwnedSystemDNDAfterVerifiedDeactivation() { releases += 1 }
+    var isSystemDNDOwnedByFocally: Bool { ownedQueryResult ?? (ownedRegistrations > releases) }
+
+    func releaseOwnedSystemDNDAfterVerifiedDeactivation() {
+        releases += 1
+        onOwnedSystemDNDReleased?()
+    }
+
+    /// Test seam (fix-dnd-ownership-lifecycle): what DNDReliabilityService
+    /// does from its verified release paths — clears ownership and notifies.
+    func completeVerifiedRelease() {
+        releases += 1
+        onOwnedSystemDNDReleased?()
+    }
 }
 
 /// Selector-based (synchronous) notification counter for the notice presence

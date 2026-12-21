@@ -334,6 +334,11 @@ class SlackService {
         )
     }
 
+    /// round-4: the write is QUEUED on the serialized status pipeline. The
+    /// desired write recorded here is the newest one — a queued apply op
+    /// reads it at execution, so a newer presence's write always replaces an
+    /// older queued one and a rest (nil desired) kills it. The completion
+    /// fires when the op settles.
     func setStatus(
         text: String,
         expirationTimestamp: Int,
@@ -365,13 +370,6 @@ class SlackService {
             ? expirationTimestamp
             : nowEpoch + Self.backupExpirationMarginSeconds
 
-        emojiUsageRecorder(statusEmoji)
-
-        let profile: [String: String] = [
-            "status_text": effectiveText,
-            "status_emoji": statusEmoji,
-            "status_expiration": "\(effectiveExpiration)"
-        ]
         // 6.1: remember what Focally set — restore only ever runs while this
         // exact status is still live on the profile (per workspace).
         let snapshot = SlackStatusSnapshot(
@@ -379,42 +377,33 @@ class SlackService {
             statusEmoji: statusEmoji,
             statusExpiration: effectiveExpiration
         )
-
-        fanOut(
-            engines: engines,
-            operation: { engine, done in
-                engine.statusService.setProfile(profile: profile, token: engine.token ?? "") { result in
-                    done(result)
-                }
-            },
-            diagnosticCode: .statusFailed
-        ) { [weak self] outcomes in
-            guard let self else { return }
-            let primaryOutcome = outcomes.first { $0.engine.metadata.isPrimary } ?? outcomes.first
-            if outcomes.contains(where: \.isSuccess) {
-                self.isConnected = true
-                self.connectionError = nil
-                if primaryOutcome?.isSuccess == true {
-                    self.lastStatusText = effectiveText
-                    self.focallySetStatus = snapshot
-                }
-                for outcome in outcomes where outcome.isSuccess {
-                    self.focallySetStatusByWorkspace[outcome.engine.metadata.id] = snapshot
-                }
-                self.logger.info("Slack status set successfully: \(statusEmoji) \(effectiveText)")
-                completion?(.success(()))
-            } else {
-                let message = outcomes.first(where: { !$0.isSuccess })?.result.failureMessage ?? "No Slack token configured"
-                self.connectionError = message
-                self.isConnected = false
-                self.logger.error("Slack setStatus failed. userMessage=\(message)")
-                completion?(.failure(SlackRequestError(message: message)))
-            }
-        }
+        // round-5 P1-1: replacing a pending desired write fires ITS completion
+        // exactly once with the discard result — an awaiter (runSlackTest et
+        // al.) must never hang on a superseded write, and identity (not
+        // content) decides whose request the queued op consumes.
+        retireDesiredStatusWrite()
+        nextDesiredStatusWriteID += 1
+        desiredStatusWrite = DesiredStatusWrite(
+            id: nextDesiredStatusWriteID,
+            streak: statusStreak,
+            profile: [
+                "status_text": effectiveText,
+                "status_emoji": statusEmoji,
+                "status_expiration": "\(effectiveExpiration)"
+            ],
+            statusEmoji: statusEmoji,
+            snapshot: snapshot,
+            completion: completion
+        )
+        streakWriteRequested = statusStreak
+        enqueueStatusPipeline(.apply)
     }
 
     func clearStatus() {
-        clearStatus(attempt: 1, targets: nil)
+        // round-4: a clear means "no desired status" — a queued apply op
+        // finds nothing to write at its dequeue validation.
+        retireDesiredStatusWrite()
+        enqueueStatusPipeline(.clear(targets: nil))
     }
 
     /// call-reliability 4.4: `clearStatus` retries with a short backoff (≥2
@@ -430,30 +419,63 @@ class SlackService {
     /// coordinator's sink). nil in production.
     var callPresenceEventSink: ((CallPresenceEvent) -> Void)?
 
+    /// In-app diagnostics: every event from this emitter (the end-of-call
+    /// clear codes) is also recorded for the Calls settings history. nil in
+    /// production → resolved to `.shared` on main at emit time; tests inject
+    /// their own store. (Optional so the nonisolated init needs no
+    /// MainActor-isolated default argument.)
+    private let diagnostics: CallPresenceDiagnostics?
+
     /// slack-clear-fallback: emits a diagnostic code into the CallDetection
-    /// os_log stream (unredacted static literals) + the test sink. os_log is
-    /// thread-safe; the sink hops to main so test assertions are deterministic.
+    /// os_log stream (unredacted static literals) + the in-app diagnostics
+    /// store + the test sink. os_log is thread-safe; the store and the sink
+    /// hop to main so test assertions are deterministic (store first, then
+    /// sink — same per-event order as the coordinator's emit).
     private func emitCallPresenceEvent(_ event: CallPresenceEvent) {
         Logger.callDetection.callPresenceEvent(event)
         let sink = callPresenceEventSink
-        DispatchQueue.main.async { sink?(event) }
+        let injectedDiagnostics = diagnostics
+        DispatchQueue.main.async {
+            MainActor.assumeIsolated {
+                (injectedDiagnostics ?? CallPresenceDiagnostics.shared).record(event)
+            }
+            sink?(event)
+        }
     }
 
-    private func clearStatus(attempt: Int, targets: [WorkspaceEngine]?) {
-        let maskedToken = maskedToken(token)
-        logger.info("clearStatus called. isEnabled=\(self.isEnabled), token=\(maskedToken), attempt=\(attempt)")
-        // slack-clear-fallback: a clear was requested — visible even when the
-        // guards below skip it, so end-of-call never logs zero Slack lines.
+    /// round-4: the clear op of the serialized pipeline (attempt 1 semantics
+    /// unchanged: the requested event fires before any guard so end-of-call
+    /// never logs zero Slack lines). Retries only the failed workspaces with
+    /// the injectable backoff; before EVERY send (R3) the write ownership is
+    /// revalidated — a write confirmed since this clear started owns the
+    /// profile now and must survive the retry. The queue makes that window
+    /// unreachable in practice; the check stays as the guard for anything
+    /// that ever bypasses the pipeline.
+    private func runClearOp(
+        streak: Int,
+        attempt: Int,
+        targets: [WorkspaceEngine]?,
+        expectedOwnerStreak: Int?
+    ) {
+        logger.info("clearStatus op. isEnabled=\(self.isEnabled), attempt=\(attempt)")
         if attempt == 1 {
             emitCallPresenceEvent(.slackClearRequested)
         }
         guard isEnabled else {
             logger.info("Skipping clearStatus because Slack integration is disabled")
+            statusPipelineItemDidFinish()
             return
         }
         let active = targets ?? engines
         guard !active.isEmpty else {
             logger.error("Skipping clearStatus because no Slack token is configured")
+            statusPipelineItemDidFinish()
+            return
+        }
+        // round-4 R3: revalidate ownership before each send.
+        guard writeOwnerStreak == expectedOwnerStreak else {
+            logger.info("Slack clearStatus discarded: a newer Focally write owns the profile; keeping it")
+            statusPipelineItemDidFinish()
             return
         }
 
@@ -484,23 +506,36 @@ class SlackService {
                 let clearedSnapshot = SlackStatusSnapshot(statusText: "", statusEmoji: "", statusExpiration: nil)
                 for outcome in outcomes {
                     self.focallySetStatusByWorkspace[outcome.engine.metadata.id] = clearedSnapshot
+                    // round-5 P1-3: per-workspace ownership on every
+                    // confirmed write (clears included).
+                    self.writeOwnerStreakByWorkspace[outcome.engine.metadata.id] = streak
                 }
                 if primaryOutcome?.isSuccess == true {
                     self.focallySetStatus = clearedSnapshot
                 }
+                self.writeOwnerStreak = streak
                 self.logger.info("Slack status cleared")
             } else if !isLastAttempt {
                 let failedEngines = failures.map { $0.engine }
                 Task { [weak self] in
                     await self?.clearStatusRetryDelay(Self.clearStatusRetryDelaySeconds)
-                    self?.clearStatus(attempt: attempt + 1, targets: failedEngines)
+                    self?.runClearOp(
+                        streak: streak,
+                        attempt: attempt + 1,
+                        targets: failedEngines,
+                        expectedOwnerStreak: expectedOwnerStreak
+                    )
                 }
+                return // the retry still holds the pipeline slot
             } else {
                 // slack-clear-fallback: all attempts failed — the call status
                 // may still be pinned on that workspace's profile.
                 let clearedSnapshot = SlackStatusSnapshot(statusText: "", statusEmoji: "", statusExpiration: nil)
                 for outcome in outcomes where outcome.isSuccess {
                     self.focallySetStatusByWorkspace[outcome.engine.metadata.id] = clearedSnapshot
+                    // round-5 P1-3: per-workspace ownership on every
+                    // confirmed write (clears included).
+                    self.writeOwnerStreakByWorkspace[outcome.engine.metadata.id] = streak
                 }
                 if primaryOutcome?.isSuccess == true {
                     self.focallySetStatus = clearedSnapshot
@@ -508,6 +543,7 @@ class SlackService {
                 }
                 self.emitCallPresenceEvent(.slackClearFailed)
             }
+            self.statusPipelineItemDidFinish()
         }
     }
 
@@ -543,12 +579,222 @@ class SlackService {
     /// completo vive en `savedSnapshotsByWorkspace`/`focallySetStatusByWorkspace`.
     private(set) var focallySetStatus: SlackStatusSnapshot?
     /// Snapshots por workspace (multi-workspace-slack): la clave es el id.
+    /// A failed fetch stores NOTHING for that workspace (nil subscript
+    /// assignment removes the key) — restore then falls back to clearing.
     private var savedSnapshotsByWorkspace: [String: SlackStatusSnapshot] = [:]
     private var focallySetStatusByWorkspace: [String: SlackStatusSnapshot] = [:]
 
+    // MARK: round-4 — the serialized status pipeline (single queue)
+
+    /// A streak is the whole run of consecutive non-idle winning presences
+    /// (round-2 R1). The coordinator opens one at every idle→presence
+    /// boundary via `beginStatusStreak()`.
+    ///
+    /// EVERY Slack status mutation — capture, write, restore, clear — is a
+    /// queued item on ONE serialized pipeline; each item carries the streak
+    /// it was enqueued for and is VALIDATED AT DEQUEUE, so an op from a
+    /// superseded streak is discarded BEFORE it can execute. Restore and
+    /// clear are queued too. This closes the interleaving windows of rounds
+    /// 1-4 by construction: no profile mutation runs while another status op
+    /// is in flight, and a write's reference and ownership are recorded
+    /// ATOMICALLY when the write confirms — a FAILED write never takes
+    /// ownership (round-4 R3), so a pending restore of the older state is
+    /// never discarded by a write that did not land.
+    private var statusStreak = 0
+    /// The streak of the last CONFIRMED profile write (SET, restore or
+    /// clear). A queued restore still runs for its own streak while its
+    /// write owns the profile — a late-landing write of a dead streak is
+    /// repaired BEFORE the next streak's capture can see it (round-4 R2b).
+    private var writeOwnerStreak: Int?
+    /// round-5 P1-3: per-workspace write ownership — the streak of the last
+    /// CONFIRMED write (SET, restore or clear) on THAT workspace. Rest-time
+    /// repair clears only touch workspaces where the streak actually landed
+    /// a write; a workspace whose capture AND write failed still holds the
+    /// USER's status and is left alone (a global owner would clear it).
+    private var writeOwnerStreakByWorkspace: [String: Int] = [:]
+    /// The streak whose sync is paused (a manual change was detected
+    /// mid-streak, 6.2); cleared at every streak start — sync resumes on the
+    /// next transition. A paused streak's ops discard themselves.
+    private var pausedStreak: Int?
+    /// The streak whose snapshots `savedSnapshotsByWorkspace` holds; a new
+    /// streak's first write re-captures.
+    private var savedSnapshotsStreak: Int?
+    /// The streak that last requested a status write, at ENQUEUE time — the
+    /// queue-level replacement of `didOverrideStatusForPresence`: a streak
+    /// that ends with a request pending but nothing landed overwrote
+    /// nothing, so rest must leave the user's status untouched (round-1
+    /// finding 1).
+    private var streakWriteRequested: Int?
+    /// The newest desired status write. The coordinator replaces it on every
+    /// apply; the queue consumes it when the SET actually goes out.
+    /// Replacement IS the old "queued write cancellation" (round-3 R1b): a
+    /// queued apply op reads this at execution, so the newest write always
+    /// wins and a rest (nil desired) kills the write.
+    private struct DesiredStatusWrite {
+        /// round-5 P1-1: identity of THIS registration. Completions are keyed
+        /// by it, never by content equality — two identical setStatus calls
+        /// are two different awaiters, and one must never consume the other's
+        /// request.
+        let id: UInt
+        let streak: Int
+        let profile: [String: String]
+        let statusEmoji: String
+        let snapshot: SlackStatusSnapshot
+        let completion: ((Result<Void, Error>) -> Void)?
+    }
+    private var desiredStatusWrite: DesiredStatusWrite?
+    private var nextDesiredStatusWriteID: UInt = 0
+
+    private enum StatusPipelineWork {
+        /// Fetch and remember the user's status before Focally overwrites it
+        /// (6.1 save).
+        case capture(((SlackStatusSnapshot?) -> Void)?)
+        /// Write the desired status — capture-first when the streak has no
+        /// snapshot yet (the SET never races the fetch), confirmation-first
+        /// when one of our writes is already live (6.2 manual-change check).
+        case apply
+        /// The streak's rest: conditional restore of the streak-start
+        /// snapshot — "there is an original snapshot AND Slack does not show
+        /// it" (round-4 R1b) — with clear fallbacks (slack-clear-fallback)
+        /// and the manual-change pause.
+        case restore(((SlackStatusRestoreOutcome) -> Void)?)
+        /// Clear the status (idle janitor, calendar-off, restore fallback).
+        /// `targets` scopes a fallback clear to the failed workspaces.
+        case clear(targets: [WorkspaceEngine]?)
+    }
+    private var statusPipeline: [(streak: Int, work: StatusPipelineWork)] = []
+    private var statusPipelineRunning = false
+
+    /// round-4: opens a new streak (idle→presence boundary). Everything the
+    /// old streak queued is discarded at its own dequeue validation; the
+    /// pause dies with it (6.2).
+    func beginStatusStreak() {
+        statusStreak += 1
+        pausedStreak = nil
+        retireDesiredStatusWrite()
+    }
+
+    /// round-5 P1-4: invalidates the pending desired write WITHOUT queueing
+    /// anything — called by the coordinator at a winner change, because the
+    /// new winner may never call setStatus (e.g. a call with
+    /// callStatusEnabled=false) and the outgoing winner's write must not land
+    /// after it lost the winner slot.
+    func retirePendingStatusWrite() {
+        retireDesiredStatusWrite()
+    }
+
+    private func enqueueStatusPipeline(_ work: StatusPipelineWork, streak: Int? = nil, front: Bool = false) {
+        let streak = streak ?? statusStreak
+        if case .apply = work {
+            // Coalesce: the newest desired write replaces a still-queued one.
+            statusPipeline.removeAll { item in
+                if case .apply = item.work { return true }
+                return false
+            }
+        }
+        if front {
+            // A restore's fallback clear jumps the queue: it completes the
+            // rest (wiping the streak's own pin) and must land BEFORE any
+            // write queued by whatever comes after the rest (round-4 R3 —
+            // the retry may never wipe a newer, still-queued write).
+            statusPipeline.insert((streak, work), at: 0)
+        } else {
+            statusPipeline.append((streak, work))
+        }
+        pumpStatusPipeline()
+    }
+
+    /// Dequeues the next item, VALIDATING it first: an item whose streak is
+    /// no longer the current one is discarded without executing (round-4).
+    /// The restore is the exception — it also runs for a superseded streak
+    /// while its write still owns the profile (the repair path).
+    private func pumpStatusPipeline() {
+        guard !statusPipelineRunning else { return }
+        while let item = statusPipeline.first, !statusPipelineItemIsValid(item) {
+            statusPipeline.removeFirst()
+            discardStatusPipelineItem(item)
+        }
+        guard let item = statusPipeline.first else { return }
+        statusPipeline.removeFirst()
+        statusPipelineRunning = true
+        switch item.work {
+        case .capture(let completion):
+            runCaptureOp(streak: item.streak, completion: completion)
+        case .apply:
+            runApplyOp(streak: item.streak)
+        case .restore(let completion):
+            runRestoreOp(streak: item.streak, completion: completion)
+        case .clear(let targets):
+            runClearOp(
+                streak: item.streak,
+                attempt: 1,
+                targets: targets,
+                expectedOwnerStreak: writeOwnerStreak
+            )
+        }
+    }
+
+    private func statusPipelineItemIsValid(_ item: (streak: Int, work: StatusPipelineWork)) -> Bool {
+        switch item.work {
+        case .capture, .apply:
+            return item.streak == statusStreak
+        case .clear:
+            // round-5 P1-2: a repair/fallback clear also runs while its streak
+            // is still the last CONFIRMED owner of the profile — a newer
+            // streak must not discard the repair that wipes the old write
+            // BEFORE the new streak's capture can save it as the user's
+            // "original". runClearOp revalidates ownership before every send,
+            // so a newer confirmed write still wins.
+            return item.streak == statusStreak || writeOwnerStreak == item.streak
+        case .restore:
+            // Runs for the resting streak (no newer one began) OR while its
+            // own write still owns the profile (the late-write repair).
+            return statusStreak == item.streak || writeOwnerStreak == item.streak
+        }
+    }
+
+    private func discardStatusPipelineItem(_ item: (streak: Int, work: StatusPipelineWork)) {
+        logger.info("Discarding stale Slack status op (streak \(item.streak), current \(statusStreak))")
+        switch item.work {
+        case .capture(let completion):
+            completion?(nil)
+        case .apply:
+            // round-5 P1-1: the desired write's completion is fired exactly
+            // once by whoever invalidated it (replace/rest/streak/clear retire
+            // or the op's own settle) — never here, never twice.
+            break
+        case .restore(let completion):
+            completion?(.keptManualStatus)
+        case .clear:
+            break
+        }
+    }
+
+    /// Called when an op fully settles; the retry-inside-an-op paths keep the
+    /// slot and return without finishing.
+    private func statusPipelineItemDidFinish() {
+        statusPipelineRunning = false
+        pumpStatusPipeline()
+    }
+
+    // MARK: pipeline ops — capture
+
     /// 6.1: fetch and remember the current status before Focally overwrites
     /// it — de TODOS los workspaces (fan-out).
-    func saveCurrentStatus(completion: ((SlackStatusSnapshot?) -> Void)? = nil) {
+    /// fix-presence-slack-state-loss: no `= nil` default — a silent empty
+    /// capture is exactly how the pre-fetch never ran.
+    /// round-5 P3 (documented, deliberately NOT consolidated): this capture op
+    /// and the inline capture in `runApplyOp`'s capture-first branch duplicate
+    /// ~8 lines of fetch-and-store. Consolidating them would mean re-entering
+    /// the pipeline from inside a running op (the capture op finishes the
+    /// slot; the apply op already holds it) — a control-flow change, not a
+    /// trivial extraction. Production captures inline in `runApplyOp`; this
+    /// path serves the explicit API (tests, direct callers).
+    func saveCurrentStatus(completion: ((SlackStatusSnapshot?) -> Void)?) {
+        enqueueStatusPipeline(.capture(completion))
+    }
+
+    private func runCaptureOp(streak: Int, completion: ((SlackStatusSnapshot?) -> Void)?) {
         fetchCurrentProfiles { [weak self] fetched in
             guard let self else {
                 completion?(nil)
@@ -564,35 +810,252 @@ class SlackService {
                 }
             }
             let primaryId = self.primaryEngine?.metadata.id
+            self.savedSnapshotsStreak = streak
             self.savedStatusSnapshot = fetched.first { $0.0.metadata.id == primaryId }?.1
+            self.statusPipelineItemDidFinish()
             completion?(self.savedStatusSnapshot)
         }
     }
 
+    // MARK: pipeline ops — apply (the desired write)
+
+    private func runApplyOp(streak: Int) {
+        guard let desired = desiredStatusWrite, desired.streak == streak else {
+            // The streak rested (nil desired) or a newer desired exists with
+            // its own queued op — nothing for this item to do.
+            statusPipelineItemDidFinish()
+            return
+        }
+        guard pausedStreak != streak else {
+            failPendingApply(desired, message: "Slack status sync paused")
+            statusPipelineItemDidFinish()
+            return
+        }
+        if streak > 0, savedSnapshotsStreak != streak {
+            // 6.1 capture-first: the SET must never race the fetch that saves
+            // the user's original status. Only coordinator streaks capture
+            // (streak 0 = the legacy direct API — no streak will ever rest
+            // to restore it, so it keeps the old SET-direct behavior).
+            fetchCurrentProfiles { [weak self] fetched in
+                guard let self else { return }
+                for (engine, snapshot) in fetched {
+                    self.savedSnapshotsByWorkspace[engine.metadata.id] = snapshot
+                }
+                self.savedSnapshotsStreak = streak
+                self.continueApplyOp(streak: streak, desired: desired)
+            }
+        } else {
+            continueApplyOp(streak: streak, desired: desired)
+        }
+    }
+
+    /// The apply op after its (possible) capture: mid-op revalidation — the
+    /// streak must still be current and the desired write must still be THE
+    /// desired one (a rest retires it, a newer apply replaces it and runs
+    /// its own op; round-3 R1b generalized).
+    private func continueApplyOp(streak: Int, desired: DesiredStatusWrite) {
+        guard statusStreak == streak, desiredMatchesQueued(desired) else {
+            statusPipelineItemDidFinish()
+            return
+        }
+        guard writeOwnerStreak == streak else {
+            // No confirmed write of THIS streak is live (a previous streak's
+            // or the janitor clear's reference is not ours to confirm
+            // against) — the first write of the streak goes straight out;
+            // its capture already ran ahead of it in the queue.
+            issueApplySet(streak: streak, desired: desired, targets: engines)
+            return
+        }
+        // 6.2 confirmation-first: one of our writes is live — overwrite only
+        // while the profile still shows it. Per workspace: a REAL mismatch
+        // (a reference exists and the live profile differs) is a manual
+        // change — pause, never overwrite, nowhere. A FAILED fetch is NOT
+        // evidence of anything (round-2 R2): that workspace is deferred to
+        // the next re-apply while the others still write (multi-workspace
+        // isolation — a 429 on one token never blocks the rest). A workspace
+        // with no reference (our write never landed there) is free to write.
+        fetchCurrentProfiles { [weak self] fetched in
+            guard let self else { return }
+            var verified: [WorkspaceEngine] = []
+            for (engine, current) in fetched {
+                guard let reference = self.focallySetStatusByWorkspace[engine.metadata.id] else {
+                    verified.append(engine)
+                    continue
+                }
+                guard let current else { continue } // unverified — deferred
+                if current != reference {
+                    self.pausedStreak = streak
+                    self.logger.info("Slack status sync paused for this presence: the user set a manual status; sync resumes on the next transition.")
+                    self.failPendingApply(desired, message: "Slack status changed manually")
+                    self.statusPipelineItemDidFinish()
+                    return
+                }
+                verified.append(engine)
+            }
+            guard !verified.isEmpty else {
+                // Every workspace's confirmation failed — the write is
+                // deferred, not failed (round-2 R2: the next re-apply
+                // retries the confirmation).
+                self.logger.info("Slack status confirmation fetch failed; the next re-apply will retry it")
+                self.failPendingApply(desired, message: "Slack status confirmation unverified")
+                self.statusPipelineItemDidFinish()
+                return
+            }
+            self.issueApplySet(streak: streak, desired: desired, targets: verified)
+        }
+    }
+
+    /// round-5 P1-1: identity, not content — two identical writes are two
+    /// different registrations; only the registration whose id still occupies
+    /// the slot owns the pending request.
+    private func desiredMatchesQueued(_ desired: DesiredStatusWrite) -> Bool {
+        desiredStatusWrite?.id == desired.id
+    }
+
+    /// Fires the pending apply completion when THIS op's desired is still the
+    /// queued one (a replaced desired already fired at its replacement —
+    /// round-5 P1-1) and clears the slot.
+    private func failPendingApply(_ desired: DesiredStatusWrite, message: String) {
+        guard desiredMatchesQueued(desired) else { return }
+        desiredStatusWrite = nil
+        desired.completion?(.failure(SlackRequestError(message: message)))
+    }
+
+    /// A superseding event (rest, clear, new streak) retires the pending
+    /// desired write: its completion fires (an awaiter must never hang) and
+    /// the queued apply op finds nothing to write at its own validation.
+    private func retireDesiredStatusWrite() {
+        if let desired = desiredStatusWrite {
+            desiredStatusWrite = nil
+            desired.completion?(.failure(SlackRequestError(message: "Slack status write superseded")))
+        }
+    }
+
+    private func issueApplySet(streak: Int, desired: DesiredStatusWrite, targets: [WorkspaceEngine]) {
+        guard desiredMatchesQueued(desired) else {
+            statusPipelineItemDidFinish()
+            return
+        }
+        // Consume at issue: the queued re-apply op behind this one finds
+        // nothing stale to rewrite (round-2 R2 — the write is real only once
+        // its SET settles, and a fresh re-apply re-registers the desired).
+        desiredStatusWrite = nil
+        emojiUsageRecorder(desired.statusEmoji)
+        fanOut(
+            engines: targets,
+            operation: { engine, done in
+                engine.statusService.setProfile(profile: desired.profile, token: engine.token ?? "") { result in
+                    done(result)
+                }
+            },
+            diagnosticCode: .statusFailed
+        ) { [weak self] outcomes in
+            guard let self else { return }
+            let primaryOutcome = outcomes.first { $0.engine.metadata.isPrimary } ?? outcomes.first
+            if outcomes.contains(where: \.isSuccess) {
+                self.isConnected = true
+                self.connectionError = nil
+                for outcome in outcomes where outcome.isSuccess {
+                    self.focallySetStatusByWorkspace[outcome.engine.metadata.id] = desired.snapshot
+                    // round-5 P1-3: per-workspace ownership — only the
+                    // workspaces where the write CONFIRMED own it; a failed
+                    // workspace keeps the user's status (and no rest clear).
+                    self.writeOwnerStreakByWorkspace[outcome.engine.metadata.id] = streak
+                }
+                if primaryOutcome?.isSuccess == true {
+                    self.lastStatusText = desired.snapshot.statusText
+                    self.focallySetStatus = desired.snapshot
+                }
+                self.writeOwnerStreak = streak
+                self.logger.info("Slack status set successfully: \(desired.statusEmoji) \(desired.snapshot.statusText)")
+                desired.completion?(.success(()))
+            } else {
+                // round-4 R3: a FAILED write never takes ownership and never
+                // becomes the restore reference — the pending restore of the
+                // older state must not be discarded by a write that did not
+                // land.
+                let message = outcomes.first(where: { !$0.isSuccess })?.result.failureMessage ?? "No Slack token configured"
+                self.connectionError = message
+                self.isConnected = false
+                self.logger.error("Slack setStatus failed. userMessage=\(message)")
+                desired.completion?(.failure(SlackRequestError(message: message)))
+            }
+            self.statusPipelineItemDidFinish()
+        }
+    }
+
     /// slack-clear-fallback: backoff before the single profile-fetch retry in
-    /// restoreSavedStatus (tests zero it via clearStatusRetryDelay).
+    /// the restore op (tests zero it via clearStatusRetryDelay).
     static let restoreFetchRetryDelaySeconds: TimeInterval = 2
 
-    /// 6.1: restore the saved status, but ONLY if the live profile is still the
-    /// status Focally set (check before restore) — per workspace. La agregación
-    /// respeta la semántica single-workspace: mismatch manual en cualquier
-    /// workspace → `.keptManualStatus` (pausa del sync); el resto según
-    /// `aggregateRestoreOutcome`.
-    ///
-    /// slack-clear-fallback: every exit path is logged and every failure path
-    /// EXCEPT a genuine manual mismatch falls back to `clearStatus()` — a
-    /// pinned "In a call" status is the worse failure. `restored` and
-    /// `clearedAsFallback` both mean "Focally's status is no longer expected
-    /// on the profile".
+    /// 6.1 / round-4: the streak's REST, enqueued by the coordinator (or
+    /// called directly). The whole decision lives HERE — never in coordinator
+    /// flags: a paused streak writes nothing (6.2); with the streak's
+    /// snapshot the restore runs "there is an original snapshot AND Slack
+    /// does not show it" (round-4 R1b — works for manual focus's direct SET
+    /// too, because it registers in the same queue); every failure path
+    /// EXCEPT a genuine manual mismatch falls back to a queued clear
+    /// (slack-clear-fallback) — a pinned "In a call" status is the worse
+    /// failure. `restored` and `clearedAsFallback` both mean "Focally's
+    /// status is no longer expected on the profile".
     func restoreSavedStatus(completion: ((SlackStatusRestoreOutcome) -> Void)? = nil) {
+        // round-4: rest invalidates the streak's queued write — the apply op
+        // behind this item finds nothing to write at its own dequeue
+        // validation.
+        retireDesiredStatusWrite()
+        enqueueStatusPipeline(.restore(completion))
+    }
+
+    private func runRestoreOp(streak: Int, completion: ((SlackStatusRestoreOutcome) -> Void)?) {
+        guard pausedStreak != streak else {
+            // 6.2: the user set a manual status mid-streak — it stays
+            // untouched. NO profile write at all on any workspace.
+            logger.info("Slack status left untouched at presence end: the user set a manual status mid-presence")
+            completion?(.keptManualStatus)
+            statusPipelineItemDidFinish()
+            return
+        }
         let active = engines
-        guard !active.isEmpty, !savedSnapshotsByWorkspace.isEmpty else {
-            // The user's own status was never captured (the save at presence
-            // start failed) — restoring is impossible; the live profile holds
-            // Focally's call status, so clearing it is the correct action.
-            logger.warning("Slack status restore: no saved snapshot (save at presence start failed); falling back to clearStatus")
-            clearStatus()
-            completion?(.clearedAsFallback)
+        guard savedSnapshotsStreak == streak, !savedSnapshotsByWorkspace.isEmpty, !active.isEmpty else {
+            if writeOwnerStreak == streak {
+                // (a) The save failed but the streak WROTE — the live profile
+                // holds Focally's status; restoring is impossible, so
+                // clearing it is the correct action (v0.14.6 root cause).
+                // round-5 P1-3: clear exactly the workspaces with a CONFIRMED
+                // write of this streak — the others still hold the user's
+                // status and are not ours to wipe.
+                let confirmed = active.filter { writeOwnerStreakByWorkspace[$0.metadata.id] == streak }
+                if confirmed.isEmpty {
+                    completion?(.unavailable)
+                } else {
+                    logger.warning("Slack status restore: no saved snapshot (save at presence start failed); falling back to clearStatus")
+                    enqueueStatusPipeline(.clear(targets: confirmed), streak: streak, front: true)
+                    completion?(.clearedAsFallback)
+                }
+            } else if streakWriteRequested == streak {
+                // (b) A write was requested but nothing landed (the streak
+                // ended while its capture/write was still queued — those ops
+                // are discarded at their own dequeue validation) — the live
+                // profile still holds the USER's status, which neither
+                // restore nor clear may touch (round-1 finding 1).
+                logger.info("Slack status left untouched at presence end: the presence ended before Focally's first write")
+                completion?(.unavailable)
+            } else {
+                // (c) Plain idle: nothing this streak touched Slack — the
+                // janitor clear (a status pinned by a dead run is the worse
+                // failure).
+                enqueueStatusPipeline(.clear(targets: nil), streak: streak, front: true)
+                completion?(.clearedAsFallback)
+            }
+            statusPipelineItemDidFinish()
+            return
+        }
+        guard writeOwnerStreak == streak else {
+            // The streak captured but never confirmed a write — nothing of
+            // OURS is on the profile, so there is nothing to restore (and
+            // nothing to fetch: round-2 R1a without the extra GET).
+            completion?(.keptManualStatus)
+            statusPipelineItemDidFinish()
             return
         }
         let lock = NSLock()
@@ -600,7 +1063,7 @@ class SlackService {
         let group = DispatchGroup()
         for engine in active {
             group.enter()
-            restoreWorkspace(engine) { outcome in
+            restoreWorkspace(engine, streak: streak) { outcome in
                 lock.lock()
                 outcomes.append(outcome)
                 lock.unlock()
@@ -615,6 +1078,7 @@ class SlackService {
             let aggregate = Self.aggregateRestoreOutcome(outcomes)
             self.logger.info("Slack status restore finished for \(outcomes.count) workspace(s): \(aggregate)")
             completion?(aggregate)
+            self.statusPipelineItemDidFinish()
         }
     }
 
@@ -636,21 +1100,47 @@ class SlackService {
     /// Restore de UN workspace — espejo de la lógica single-workspace
     /// (fetch con retry único, mismatch manual se respeta, fallo de
     /// escritura cae a clear).
+    /// round-4: the reference is captured at the START of this restore and
+    /// the serialized pipeline guarantees no other Focally write can land
+    /// between the fetch and the SET — the round-2/3 R2/R3 identity tokens
+    /// are gone because the interleavings they guarded against cannot
+    /// happen: a mismatch against the reference IS the manual-change test,
+    /// and a failed write never owns the profile.
     private func restoreWorkspace(
         _ engine: WorkspaceEngine,
+        streak: Int,
         retriedFetch: Bool = false,
         completion: @escaping (SlackStatusRestoreOutcome) -> Void
     ) {
         guard let saved = savedSnapshotsByWorkspace[engine.metadata.id] else {
-            logger.warning("Slack status restore: no saved snapshot for workspace \(engine.metadata.name); falling back to clearStatus")
-            clearStatus(attempt: 1, targets: [engine])
-            completion(.clearedAsFallback)
+            if writeOwnerStreakByWorkspace[engine.metadata.id] == streak {
+                // The streak's write landed here without a snapshot (the
+                // capture failed) — the pinned status is ours to clear.
+                logger.warning("Slack status restore: no saved snapshot for workspace \(engine.metadata.name); falling back to clearStatus")
+                enqueueStatusPipeline(.clear(targets: [engine]), streak: streak, front: true)
+                completion(.clearedAsFallback)
+            } else {
+                // round-5 P1-3: no snapshot AND no confirmed write of this
+                // streak on that workspace — the profile there still holds
+                // the USER's status; a rest clear must not wipe it.
+                logger.info("Slack status restore left untouched (workspace \(engine.metadata.name)): no snapshot and no confirmed Focally write there")
+                completion(.unavailable)
+            }
             return
         }
+        let expectedReference = focallySetStatusByWorkspace[engine.metadata.id]
         fetchCurrentProfile(engine: engine) { [weak self] current in
             DispatchQueue.main.async {
                 guard let self else { completion(.unavailable); return }
-                self.finishRestoreWorkspace(engine, saved: saved, current: current, retriedFetch: retriedFetch, completion: completion)
+                self.finishRestoreWorkspace(
+                    engine,
+                    streak: streak,
+                    saved: saved,
+                    expectedReference: expectedReference,
+                    current: current,
+                    retriedFetch: retriedFetch,
+                    completion: completion
+                )
             }
         }
     }
@@ -660,7 +1150,9 @@ class SlackService {
     /// failed — it is NOT a manual mismatch (a mismatch needs a real value).
     private func finishRestoreWorkspace(
         _ engine: WorkspaceEngine,
+        streak: Int,
         saved: SlackStatusSnapshot,
+        expectedReference: SlackStatusSnapshot?,
         current: SlackStatusSnapshot?,
         retriedFetch: Bool,
         completion: @escaping (SlackStatusRestoreOutcome) -> Void
@@ -672,21 +1164,49 @@ class SlackService {
                 self?.fetchCurrentProfile(engine: engine) { [weak self] current in
                     DispatchQueue.main.async {
                         guard let self else { completion(.unavailable); return }
-                        self.finishRestoreWorkspace(engine, saved: saved, current: current, retriedFetch: true, completion: completion)
+                        self.finishRestoreWorkspace(
+                            engine,
+                            streak: streak,
+                            saved: saved,
+                            expectedReference: expectedReference,
+                            current: current,
+                            retriedFetch: true,
+                            completion: completion
+                        )
                     }
                 }
             }
             return
         }
         if current == nil {
-            // Second fetch failure: the live status is almost certainly still
-            // Focally's call status — leaving it pinned is the worse failure.
-            logger.error("Slack status restore: profile fetch failed twice (workspace \(engine.metadata.name)); falling back to clearStatus")
-            clearStatus(attempt: 1, targets: [engine])
-            completion(.clearedAsFallback)
+            if writeOwnerStreakByWorkspace[engine.metadata.id] == streak {
+                // Second fetch failure on a workspace this streak WROTE: the
+                // live status is almost certainly still Focally's call status
+                // — leaving it pinned is the worse failure. (round-3 R3's
+                // ownership check is the pipeline's guarantee now: no Focally
+                // write can land while this op holds the pipeline.)
+                logger.error("Slack status restore: profile fetch failed twice (workspace \(engine.metadata.name)); falling back to clearStatus")
+                enqueueStatusPipeline(.clear(targets: [engine]), streak: streak, front: true)
+                completion(.clearedAsFallback)
+            } else {
+                // round-5 P1-3: nothing of ours ever confirmed on this
+                // workspace — the unknown live status may well be the
+                // user's own; wiping it is not ours to do.
+                logger.info("Slack status restore left untouched (workspace \(engine.metadata.name)): profile fetch failed and no confirmed Focally write there")
+                completion(.unavailable)
+            }
             return
         }
-        guard current == focallySetStatusByWorkspace[engine.metadata.id] else {
+        // round-4 R1b: restore only "there is an original snapshot AND Slack
+        // does not show it" — the live profile already holding the original
+        // needs no write at all.
+        if current == saved {
+            completion(.restored)
+            return
+        }
+        // 6.1: the live profile must still hold what Focally set — a manual
+        // mid-presence change is kept as-is, never overwritten.
+        guard current == expectedReference else {
             logger.info("Slack status restore skipped: live status was changed after Focally set it (workspace \(engine.metadata.name)); keeping the user's status")
             completion(.keptManualStatus)
             return
@@ -710,7 +1230,8 @@ class SlackService {
                 case .failure(let error):
                     // The live profile was just verified to hold Focally's
                     // call status; the restore write failed — clear rather
-                    // than leave "In a call" pinned (clearStatus retries).
+                    // than leave "In a call" pinned (the queued clear
+                    // retries).
                     self.logger.error("Slack status restore failed (workspace \(engine.metadata.name)). userMessage=\(error.displayMessage); falling back to clearStatus")
                     self.emitWorkspaceDiagnosticEvent(
                         SlackWorkspaceDiagnosticEvent(
@@ -719,31 +1240,24 @@ class SlackService {
                             code: .restoreFailed
                         )
                     )
-                    self.clearStatus(attempt: 1, targets: [engine])
+                    self.enqueueStatusPipeline(.clear(targets: [engine]), streak: streak, front: true)
                     completion(.clearedAsFallback)
                 case .success:
                     if engine.metadata.isPrimary {
                         self.lastStatusText = saved.statusText.isEmpty ? nil : saved.statusText
                         self.focallySetStatus = saved
                     }
+                    // The restored snapshot is now the live reference — the
+                    // restore IS a write of this streak.
                     self.focallySetStatusByWorkspace[engine.metadata.id] = saved
+                    // round-5 P1-3: per-workspace ownership on every
+                    // confirmed write.
+                    self.writeOwnerStreakByWorkspace[engine.metadata.id] = streak
+                    self.writeOwnerStreak = streak
                     self.logger.info("Slack status restored: \(saved.statusEmoji) \(saved.statusText)")
                     completion(.restored)
                 }
             }
-        }
-    }
-
-    /// 6.2: checks the live profile against the status Focally last set — en
-    /// TODOS los workspaces (AND). A fetch failure conservatively reports
-    /// "still live" (no false pause).
-    func confirmFocallyStatusStillLive(completion: @escaping (Bool) -> Void) {
-        fetchCurrentProfiles { [weak self] fetched in
-            guard let self else { completion(false); return }
-            let live = fetched.allSatisfy { engine, current in
-                current == nil || current == self.focallySetStatusByWorkspace[engine.metadata.id]
-            }
-            completion(live)
         }
     }
 
@@ -832,8 +1346,11 @@ class SlackService {
                 // Slack encodes status_expiration as a JSON number, but it may
                 // arrive as a numeric string (e.g. echoed from a form-encoded
                 // profile.set) — accept both or snapshot comparisons break.
-                statusExpiration: (profile["status_expiration"] as? Int)
-                    ?? (profile["status_expiration"] as? String).flatMap(Int.init)
+                // 0 means "no expiration" (Slack zero-fills); normalize to nil
+                // so it compares equal to snapshots cleared with nil.
+                statusExpiration: ((profile["status_expiration"] as? Int)
+                    ?? (profile["status_expiration"] as? String).flatMap(Int.init))
+                    .flatMap { $0 == 0 ? nil : $0 }
             ))
         }
     }
@@ -860,6 +1377,7 @@ class SlackService {
     private init() {
         self.enabledDefaults = .standard
         self.requestPerformer = nil
+        self.diagnostics = nil
         self.makeClient = { SlackAPIClient(now: Date.init) }
         self.emojiUsageRecorder = { statusEmoji in
             // Registrar uso del emoji (async para evitar conflicto con @MainActor)
@@ -906,10 +1424,12 @@ class SlackService {
         clearStatusRetryDelay: @escaping (TimeInterval) async -> Void = { seconds in
             try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
         },
-        workspaceStore: SlackWorkspaceStore? = nil
+        workspaceStore: SlackWorkspaceStore? = nil,
+        diagnostics: CallPresenceDiagnostics? = nil
     ) {
         self.enabledDefaults = enabledDefaults
         self.requestPerformer = requestPerformer
+        self.diagnostics = diagnostics
         self.makeClient = { SlackAPIClient(transport: requestPerformer, now: now) }
         self.emojiUsageRecorder = emojiUsageRecorder
         self.now = now

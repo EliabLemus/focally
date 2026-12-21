@@ -117,6 +117,14 @@ private final class MultiWorkspaceFakeTransport {
         return (Self.profilePayload(of: last.body) as? [String: String]) ?? [:]
     }
 
+    /// round-5 P1-3: decoded `profile=` payload of EVERY users.profile.set
+    /// for a token (the rest-clear assertions need them all, not just last).
+    func setPayloads(token: String) -> [[String: String]] {
+        calls(token: token, containing: "users.profile.set").compactMap {
+            Self.profilePayload(of: $0.body) as? [String: String]
+        }
+    }
+
     func allCalls() -> [Call] {
         lock.lock()
         defer { lock.unlock() }
@@ -379,6 +387,48 @@ final class SlackMultiWorkspaceFanOutTests {
         // adicional tras el cambio manual (exactamente 1 profile.set: el setStatus).
         #expect(transport.profilePayloadOfLastSet(token: "xoxp-A")["status_text"] == "Lunch")
         #expect(transport.calls(token: "xoxp-B", containing: "users.profile.set").count == 1)
+    }
+
+    @Test func restClearSkipsWorkspacesWithoutConfirmedWrite() async {
+        // round-5 P1-3: X fails BOTH its capture and its SET while Y succeeds
+        // → the (old, global) writeOwnerStreak said the streak owned the
+        // profile, so rest enqueued a fallback clear for X too and wiped the
+        // USER's status on a workspace Focally never wrote. Ownership is per
+        // workspace now: the rest clear only touches workspaces with a
+        // confirmed write; Y restores normally.
+        let service = makeService()
+        service.addWorkspace(name: "X", token: "xoxp-X")
+        service.addWorkspace(name: "Y", token: "xoxp-Y")
+        transport.setManualProfile(
+            ["status_text": "UserX", "status_emoji": ":x:", "status_expiration": 0],
+            token: "xoxp-X"
+        )
+        transport.setManualProfile(
+            ["status_text": "UserY", "status_emoji": ":y:", "status_expiration": 1_700_000_000],
+            token: "xoxp-Y"
+        )
+
+        // The presence: X's capture fails (no snapshot stored) and X's SET
+        // fails; Y captures and writes fine → aggregate success.
+        transport.failingTokens = ["xoxp-X"]
+        _ = await saveAndWait(service)
+        let result = await awaitSetStatus(service, text: "In a call")
+        guard case .success = result else {
+            Issue.record("the healthy workspace must yield aggregate success")
+            return
+        }
+
+        // X recovers — a buggy rest clear would now LAND there.
+        transport.failingTokens = []
+        _ = await restoreAndWait(service)
+
+        // X: no rest clear may wipe the user's status where Focally never
+        // confirmed a write — X's only SET is the failed "In a call" one.
+        #expect(transport.setPayloads(token: "xoxp-X").count == 1)
+        #expect(transport.setPayloads(token: "xoxp-X").contains { $0["status_text"] == "" } == false)
+
+        // Y: Focally's write DID land there → the original is restored.
+        #expect(transport.profilePayloadOfLastSet(token: "xoxp-Y")["status_text"] == "UserY")
     }
 
     @Test func aggregateRestoreOutcomePriority() {

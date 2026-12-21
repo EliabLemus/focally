@@ -76,19 +76,35 @@ protocol PresenceSlackServicing: AnyObject {
     @discardableResult
     func requestSlackDNDSnooze(minutes: Int) -> Bool
     func disableSlackDND()
-    // slack-presence-sync 6.1/6.2 — status restore & manual-override pause.
-    func saveCurrentStatus()
-    /// slack-clear-fallback: restore reports what actually happened. Every
-    /// non-mismatch failure path falls back to `clearStatus()` inside the
-    /// service — callers never need to clear again on a failed restore.
+    /// round-4: opens a new status streak at the idle→presence boundary. The
+    /// service's serialized pipeline discards every op the old streak still
+    /// has queued, at dequeue.
+    func beginStatusStreak()
+    /// round-5 P1-4: invalidates the pending desired status write at a
+    /// winner change — the new winner may never call setStatus (e.g. a call
+    /// with callStatusEnabled=false), and the outgoing winner's write must
+    /// not land after it lost the winner slot.
+    func retirePendingStatusWrite()
+    /// slack-clear-fallback: restore reports what actually happened — the
+    /// whole rest decision (restore / fallback clear / manual-change keep /
+    /// leave-untouched) lives INSIDE the queued op, never here.
     func restoreSavedStatus(completion: ((SlackStatusRestoreOutcome) -> Void)?)
-    /// True when the live Slack profile still shows the status Focally set
-    /// (users.profile.get check). False → the user changed it manually and
-    /// status sync pauses until the next presence transition (6.2).
-    func confirmFocallyStatusStillLive(completion: @escaping (Bool) -> Void)
     /// call-reliability 4.3: blocking status clear for the terminate path.
     @discardableResult
     func clearStatusSynchronously(timeoutSeconds: TimeInterval) -> Bool
+}
+
+extension PresenceSlackServicing {
+    /// Default for test fakes: no workspace emoji list loaded, so the
+    /// unknown-shortcode warning (TASK-058) is silently skipped.
+    var workspaceEmojiCodes: [String] { [] }
+    /// round-4: fakes don't track streaks — the no-op keeps the queue-less
+    /// doubles compiling (the real service owns the serialized pipeline).
+    func beginStatusStreak() {}
+    /// round-5 P1-4: fakes don't queue desired writes — no-op default.
+    func retirePendingStatusWrite() {}
+    func restoreSavedStatus(completion: ((SlackStatusRestoreOutcome) -> Void)?) { completion?(.restored) }
+    func clearStatusSynchronously(timeoutSeconds: TimeInterval) -> Bool { false }
 }
 
 /// slack-clear-fallback: what the end-of-call status restore did.
@@ -103,16 +119,6 @@ enum SlackStatusRestoreOutcome: Equatable {
     case keptManualStatus
     /// Nothing could be done (e.g. no Slack token configured).
     case unavailable
-}
-
-extension PresenceSlackServicing {
-    /// Default for test fakes: no workspace emoji list loaded, so the
-    /// unknown-shortcode warning (TASK-058) is silently skipped.
-    var workspaceEmojiCodes: [String] { [] }
-    func saveCurrentStatus() {}
-    func restoreSavedStatus(completion: ((SlackStatusRestoreOutcome) -> Void)?) { completion?(.restored) }
-    func confirmFocallyStatusStillLive(completion: @escaping (Bool) -> Void) { completion(true) }
-    func clearStatusSynchronously(timeoutSeconds: TimeInterval) -> Bool { false }
 }
 
 @MainActor
@@ -145,11 +151,20 @@ extension DNDService {
 /// call-reliability 4.2 — ownership ledger seam consumed by the coordinator:
 /// external DND at call start is registered, never released; owned DND is
 /// released exactly once after verified deactivation.
+/// fix-dnd-ownership-lifecycle: the ledger (not the coordinator) owns the
+/// release timing — the coordinator mirrors the verified completion.
 @MainActor
 protocol SystemDNDOwnershipLedging: AnyObject {
     func registerOwnedSystemDND()
     func registerExternalSystemDND()
     func releaseOwnedSystemDNDAfterVerifiedDeactivation()
+    /// Registered-ownership query — the terminate path must NOT deactivate
+    /// external (user) DND on quit.
+    var isSystemDNDOwnedByFocally: Bool { get }
+    /// Fired when the ledger completes an owned release after externally
+    /// verified deactivation — the coordinator mirrors `ownsSystemDND` from
+    /// this notification instead of clearing the flag up front.
+    var onOwnedSystemDNDReleased: (() -> Void)? { get set }
 }
 
 extension DNDReliabilityService: SystemDNDOwnershipLedging {}
@@ -207,7 +222,15 @@ final class DefaultPresenceCoordinator: PresenceCoordinating {
     private(set) var wantsSystemDND = false
     private var ownedSlackDNDRequest: SlackDNDRequest?
     /// 4.2: ownership ledger (DNDReliabilityService in production).
-    var dndOwnershipLedger: (any SystemDNDOwnershipLedging)?
+    /// fix-dnd-ownership-lifecycle: the ledger reports each verified owned
+    /// release — `ownsSystemDND` mirrors it and is never cleared up front.
+    var dndOwnershipLedger: (any SystemDNDOwnershipLedging)? {
+        didSet {
+            dndOwnershipLedger?.onOwnedSystemDNDReleased = { [weak self] in
+                self?.ownsSystemDND = false
+            }
+        }
+    }
     /// 3.2: notice-mode captures — soft presence (no DND/pause/status).
     private(set) var isNoticePresenceActive = false
     private var noticeCallClients: [CallClient] = []
@@ -229,38 +252,16 @@ final class DefaultPresenceCoordinator: PresenceCoordinating {
         isNoticePresenceActive = active
         NotificationCenter.default.post(name: .noticePresenceDidChange, object: self)
     }
-    /// 6.1: Focally saved the user's status before overwriting → restore (not
-    /// clear) when this presence ends.
-    private var didOverrideStatusForPresence = false
-    private var slackStatusSyncPausedForPresence = false
-    private func resetSlackSyncForTransition() {
-        didOverrideStatusForPresence = false
-        slackStatusSyncPausedForPresence = false
-    }
-    /// 6.2: Slack status sync paused (manual override detected) until the next
-    /// presence transition.
-    private func pauseSlackStatusSyncForPresence() {
-        guard !slackStatusSyncPausedForPresence else { return }
-        slackStatusSyncPausedForPresence = true
-        callEmojiLogger.info("Slack status sync paused for this presence: the user set a manual status; sync resumes on the next transition.")
-    }
-    /// 6.1/6.2: saves the user's status before Focally's first overwrite of
-    /// this presence; on re-applies, overwrites only while Focally's status is
-    /// still live on the profile — a manual change pauses sync until the next
-    /// transition.
-    private func overwriteSlackStatus(_ write: @escaping () -> Void) {
-        guard !slackStatusSyncPausedForPresence else { return }
-        if didOverrideStatusForPresence {
-            slackService.confirmFocallyStatusStillLive { [weak self] live in
-                guard let self else { return }
-                if live { write() } else { self.pauseSlackStatusSyncForPresence() }
-            }
-        } else {
-            didOverrideStatusForPresence = true
-            slackService.saveCurrentStatus()
-            write()
-        }
-    }
+    /// round-4: the ONLY Slack-sync bookkeeping left in the coordinator —
+    /// "a status write was requested this streak". At rest it selects the
+    /// restore op (which decides restore / fallback clear / keep-manual /
+    /// leave-untouched) instead of the idle janitor clear. Everything the
+    /// old pipeline tracked — capture pending, write settled, manual pause,
+    /// streak/transition generations, queued write, pipeline busy — lives in
+    /// SlackService's serialized status queue now: ops are validated at
+    /// dequeue, so the interleaving windows rounds 1-4 kept re-finding are
+    /// closed by construction, not by more tokens.
+    private var slackStatusWriteRequested = false
 
     private(set) var currentPresence: PresenceState = .idle
     var isManualFocusActive: Bool { manualMode != nil }
@@ -308,20 +309,26 @@ final class DefaultPresenceCoordinator: PresenceCoordinating {
     func manualFocusStarted(mode: FocusMode, systemDNDEnabled: Bool) {
         manualMode = mode.sanitized()
         manualSystemDNDEnabled = systemDNDEnabled
-        resetSlackSyncForTransition()
+        // round-2 R1b / round-4: focus is just another presence inside the
+        // streak — no reset, no bypass: its SET registers on the same
+        // serialized queue, so the streak's capture survives for the rest
+        // restore.
         applyWinningPresence()
     }
 
     func manualFocusEnded() {
         manualMode = nil
-        resetSlackSyncForTransition()
         applyWinningPresence()
     }
 
     func calendarMeetingUpdated(_ meeting: CalendarMeeting?) {
-        let changed = meeting?.id != rememberedMeeting?.id
+        // round-2 R4: NO slack-sync bookkeeping here — applyWinningPresence
+        // derives the streak/transition semantics from the ACTUAL winner. A
+        // meeting-ID change while the same call keeps winning no longer
+        // resets anything (the old full reset here re-captured and overwrote
+        // a status the user had set manually); a meeting change under focus
+        // never reaches an apply at all (focus owns the presence).
         rememberedMeeting = meeting
-        if changed { resetSlackSyncForTransition() }
         guard manualMode == nil else { return }
         applyWinningPresence()
     }
@@ -412,6 +419,10 @@ final class DefaultPresenceCoordinator: PresenceCoordinating {
         CallActivityTracker.shared.isCallActive = false
         // 4.3: blocking cleanup — the process is dying; no fire-and-forget.
         slackService.clearStatusSynchronously(timeoutSeconds: 3)
+        // fix-dnd-ownership-lifecycle: consult the REGISTERED ownership before
+        // the synchronous deactivation — external (user) DND must survive the
+        // quit. The blocking Slack clear above still runs either way.
+        guard dndOwnershipLedger?.isSystemDNDOwnedByFocally ?? ownsSystemDND else { return }
         if dndService.performSynchronousDeactivationCleanup(timeoutSeconds: 3) {
             ownsSystemDND = false
             dndOwnershipLedger?.releaseOwnedSystemDNDAfterVerifiedDeactivation()
@@ -428,17 +439,49 @@ final class DefaultPresenceCoordinator: PresenceCoordinating {
     }
 
     private func applyWinningPresence() {
+        let previous = currentPresence
+        let winner: PresenceState
         if let client = winningCallClient {
-            currentPresence = .activeCall(client)
-            applyActiveCall(client)
+            winner = .activeCall(client)
         } else if let manualMode {
-            currentPresence = .manualFocus(manualMode)
-            applyManualFocus(manualMode)
+            winner = .manualFocus(manualMode)
         } else if let rememberedMeeting {
-            currentPresence = .calendarMeeting(rememberedMeeting)
-            applyCalendarMeeting(rememberedMeeting)
+            winner = .calendarMeeting(rememberedMeeting)
         } else {
-            currentPresence = .idle
+            winner = .idle
+        }
+        currentPresence = winner
+        let wasIdle = previous == .idle
+        let isIdle = winner == .idle
+        if wasIdle != isIdle, !isIdle {
+            // round-2 R1 / round-4: STREAK START (idle→presence). The
+            // service's serialized pipeline opens a new streak — every op
+            // the old streak still has queued is discarded at dequeue, and
+            // a manual-change pause dies with it (6.2: sync resumes here).
+            slackService.beginStatusStreak()
+            slackStatusWriteRequested = false
+        }
+        // Within-streak winner change: the queue's desired-write slot is
+        // replaced by the new winner's setStatus, and the stale op no-ops at
+        // its own dequeue validation (round-2 R1b/R4, round-3 R1b — all by
+        // construction now). round-5 P1-4: a winner that never calls setStatus
+        // (callStatusEnabled=false) must not leave the OUTGOING winner's write
+        // live either — retire it at the change, not only in setStatus. The
+        // idle transition is excluded: applyIdle's restore/clear already
+        // retire, and a streak start retires in beginStatusStreak.
+        if previous != winner, winner != .idle {
+            slackService.retirePendingStatusWrite()
+        }
+        switch winner {
+        case .activeCall(let client):
+            applyActiveCall(client)
+        case .manualFocus(let mode):
+            applyManualFocus(mode)
+        case .calendarMeeting(let meeting):
+            applyCalendarMeeting(meeting)
+        case .idle:
+            // Real rest (or a repeat idle apply): consume the streak's
+            // indicators — restore once, then reset.
             applyIdle()
         }
     }
@@ -456,14 +499,16 @@ final class DefaultPresenceCoordinator: PresenceCoordinating {
                 )
                 warnIfEmojiNotInWorkspace(resolved.emoji)
                 let expiration = Int(now().addingTimeInterval(4 * 3600).timeIntervalSince1970)
-                overwriteSlackStatus { [weak self] in
-                    self?.slackService.setStatus(
-                        text: settings.sanitizedStatusMessage,
-                        expirationTimestamp: expiration,
-                        taskEmoji: resolved.emoji,
-                        fallbackEmoji: self?.slackService.savedStatusEmoji()
-                    )
-                }
+                // round-4: the write is queued on the service's serialized
+                // pipeline — capture-first, confirm-on-re-apply, discard on
+                // stale streak, all decided at dequeue.
+                slackStatusWriteRequested = true
+                slackService.setStatus(
+                    text: settings.sanitizedStatusMessage,
+                    expirationTimestamp: expiration,
+                    taskEmoji: resolved.emoji,
+                    fallbackEmoji: slackService.savedStatusEmoji()
+                )
             } else {
                 // Known branch: Slack integration not connected — the status
                 // write is skipped for that reason (static reason code).
@@ -487,16 +532,15 @@ final class DefaultPresenceCoordinator: PresenceCoordinating {
     }
 
     private func applyIdle() {
-        // 6.1: restore (not clear) — but only what Focally overwrote; a manual
-        // user status detected mid-presence was never overwritten (6.2).
-        if didOverrideStatusForPresence && !slackStatusSyncPausedForPresence {
-            // slack-clear-fallback: every non-mismatch failure path inside
-            // SlackService.restoreSavedStatus already falls back to
-            // clearStatus() (and emits slack.clear:requested). Deliberately
-            // NO second clearStatus() here — a "bad" outcome means the status
-            // was intentionally kept (manual change) or nothing is settable
-            // (no token). The completion only mirrors the outcome into the
-            // CallDetection log stream the owner triages.
+        // round-4: the whole rest decision lives in the queued restore op —
+        // "there is an original snapshot AND Slack does not show it", with
+        // the manual-change pause, the leave-untouched case (round-1
+        // finding 1) and every fallback clear inside the service. The
+        // coordinator only picks WHO answers the rest: a streak that
+        // requested a write gets the restore op; a streak that never
+        // touched Slack gets the idle janitor clear (a status pinned by a
+        // dead run is the worse failure — slack-clear-fallback).
+        if slackStatusWriteRequested {
             slackService.restoreSavedStatus { [weak self] outcome in
                 guard let self else { return }
                 switch outcome {
@@ -507,18 +551,23 @@ final class DefaultPresenceCoordinator: PresenceCoordinating {
                 case .keptManualStatus:
                     self.callEmojiLogger.info("Slack status kept after presence end: changed manually mid-presence")
                 case .unavailable:
-                    self.callEmojiLogger.error("Slack status not cleared after presence end: no token")
+                    self.callEmojiLogger.info("Slack status left untouched at presence end")
                 }
             }
         } else {
             slackService.clearStatus()
         }
-        resetSlackSyncForTransition()
+        slackStatusWriteRequested = false
         releaseOwnedDND()
     }
 
     private func applyManualFocus(_ mode: FocusMode) {
         if slackService.isEnabled {
+            // round-4 R1b: manual focus registers its SET in the SAME queue —
+            // the streak captures the original before the focus status lands,
+            // so real rest restores it (focus used to write around the
+            // pipeline and rest then cleared the user's status).
+            slackStatusWriteRequested = true
             let expiration = Int(now().addingTimeInterval(TimeInterval(mode.sanitizedDurationMinutes * 60)).timeIntervalSince1970)
             slackService.setStatus(
                 text: mode.statusText,
@@ -553,14 +602,15 @@ final class DefaultPresenceCoordinator: PresenceCoordinating {
             let eventEmoji = calendarSettings.useEventEmojisForStatus && !extractedEmojis.isEmpty
                 ? EmojiExtractor.shared.concatenate(emojis: extractedEmojis)
                 : nil
-            overwriteSlackStatus { [weak self] in
-                self?.slackService.setStatus(
-                    text: text,
-                    expirationTimestamp: Int(meeting.endTime.timeIntervalSince1970),
-                    taskEmoji: eventEmoji,
-                    fallbackEmoji: nil
-                )
-            }
+            // round-4: the write is queued on the service's serialized
+            // pipeline — see applyActiveCall.
+            slackStatusWriteRequested = true
+            slackService.setStatus(
+                text: text,
+                expirationTimestamp: Int(meeting.endTime.timeIntervalSince1970),
+                taskEmoji: eventEmoji,
+                fallbackEmoji: nil
+            )
         } else {
             slackService.clearStatus()
         }
@@ -579,22 +629,28 @@ final class DefaultPresenceCoordinator: PresenceCoordinating {
         wantsSystemDND = shouldActivate
         if shouldActivate {
             // 4.2: DND already on and not ours → external ownership (never
-            // released by Focally). Ours (orphan of a failed release) is reused.
-            guard !ownsSystemDND else { return }
+            // released by Focally). Ours and still on is reused. Ours with a
+            // pending (unverified) release already flipped the DND-service
+            // mirror off → re-activate: fix-dnd-ownership-lifecycle, wants
+            // came back before the release was confirmed.
             if dndService.isDNDActive {
-                dndOwnershipLedger?.registerExternalSystemDND()
+                if !ownsSystemDND {
+                    dndOwnershipLedger?.registerExternalSystemDND()
+                }
                 return
             }
             dndService.activateDND()
             ownsSystemDND = true
             dndOwnershipLedger?.registerOwnedSystemDND()
         } else if ownsSystemDND {
-            if dndService.isDNDActive {
-                dndService.deactivateDND()
-                ownsSystemDND = false
-                dndOwnershipLedger?.releaseOwnedSystemDNDAfterVerifiedDeactivation()
-            } else {
-                dndService.deactivateDND()
+            // fix-dnd-ownership-lifecycle: the coordinator NO LONGER clears
+            // ownsSystemDND or the persisted marker here — the reliability
+            // service clears both only after externally verifying the DND is
+            // off (then notifies via onOwnedSystemDNDReleased). A process
+            // death in between leaves the marker for launch reconciliation.
+            let mirrorWasActive = dndService.isDNDActive
+            dndService.deactivateDND()
+            if !mirrorWasActive {
                 scheduleDNDReconciliation { [weak self] in
                     self?.reconcilePendingSystemDNDRelease()
                 }
@@ -604,9 +660,10 @@ final class DefaultPresenceCoordinator: PresenceCoordinating {
 
     private func reconcilePendingSystemDNDRelease() {
         guard ownsSystemDND, !wantsSystemDND else { return }
+        // fix-dnd-ownership-lifecycle: re-request the deactivation only — the
+        // release itself completes through the ledger's verified path
+        // (onOwnedSystemDNDReleased); this method never clears ownership.
         dndService.deactivateDND()
-        ownsSystemDND = false
-        dndOwnershipLedger?.releaseOwnedSystemDNDAfterVerifiedDeactivation()
     }
 
     private func applySlackDND(request: SlackDNDRequest?) {

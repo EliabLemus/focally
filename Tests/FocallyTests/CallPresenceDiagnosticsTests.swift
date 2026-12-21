@@ -106,6 +106,37 @@ final class CallPresenceDiagnosticsTests {
         #expect(diagnostics.recentCodes.first == .callStarted)
         #expect(diagnostics.recentCodes.last == .callEnded) // no session attached → no resume event
     }
+
+    // MARK: slack service wiring — end-of-call clear codes (previously
+    // OSLog-only) reach the in-app store while the test sink is unchanged.
+
+    @Test func slackServiceClearEventsReachTheInAppStorePreservingSink() async {
+        let diagnostics = CallPresenceDiagnostics()
+        // Disabled + no token: clearStatus emits the requested code before its
+        // guards skip the transport — the lightest real-service seam trigger.
+        let service = SlackService(
+            tokenForTesting: nil,
+            enabled: false,
+            enabledDefaults: UserDefaults(suiteName: "CallPresenceDiagnosticsTests")!,
+            requestPerformer: { _, _ in },
+            diagnostics: diagnostics
+        )
+        var sink: [CallPresenceEvent] = []
+        service.callPresenceEventSink = { sink.append($0) }
+
+        service.clearStatus()
+
+        #expect(await waitUntil { diagnostics.recentCodes == [.slackClearRequested] })
+        #expect(await waitUntil { sink == [.slackClearRequested] }) // sink still mirrors every event
+    }
+
+    private func waitUntil(_ condition: @MainActor () -> Bool, maxTicks: Int = 300) async -> Bool {
+        for _ in 0..<maxTicks {
+            if condition() { return true }
+            await Task.yield()
+        }
+        return condition()
+    }
 }
 
 // MARK: - Minimal fakes (protocol-extension defaults cover the rest)
@@ -114,6 +145,7 @@ final class CallPresenceDiagnosticsTests {
 private final class StubSlackService: PresenceSlackServicing {
     var isEnabled = false
     func savedStatusEmoji() -> String { "" }
+
     func setStatus(text: String, expirationTimestamp: Int, taskEmoji: String?, fallbackEmoji: String?) {}
     func clearStatus() {}
     func requestSlackDNDSnooze(minutes: Int) -> Bool { false }
