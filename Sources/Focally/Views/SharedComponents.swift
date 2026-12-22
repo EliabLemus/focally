@@ -4,12 +4,52 @@ import SwiftUI
 
 struct FocallyToggleButton: View {
     @Binding var isOn: Bool
+    var labelKey: String?
+
+    init(isOn: Binding<Bool>, labelKey: String? = nil) {
+        _isOn = isOn
+        self.labelKey = labelKey
+    }
 
     var body: some View {
+        if let labelKey {
+            HStack {
+                LocalizedText(labelKey)
+                Spacer()
+                switchView
+                    .accessibilityLabel(AppLanguage.shared.localizedString(labelKey))
+            }
+        } else {
+            switchView
+        }
+    }
+
+    private var switchView: some View {
         Toggle("", isOn: $isOn)
             .toggleStyle(.switch)
             .tint(Color.focallyPrimary)
             .labelsHidden()
+    }
+}
+
+// MARK: - Focally Card
+
+/// Card-like container: fixed inset, corner radius 12, `focallySurfaceContainerLow` fill.
+struct FocallyCard<Content: View>: View {
+    private let content: () -> Content
+
+    init(@ViewBuilder content: @escaping () -> Content) {
+        self.content = content
+    }
+
+    var body: some View {
+        content()
+            // ponytail: FocallySpacing has no 12pt token; small(8) + unit(4) keeps the inset token-based
+            .padding(FocallySpacing.small + FocallySpacing.unit)
+            .background(
+                RoundedRectangle(cornerRadius: 12)
+                    .fill(Color.focallySurfaceContainerLow)
+            )
     }
 }
 
