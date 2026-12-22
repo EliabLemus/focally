@@ -5,6 +5,11 @@ All notable changes to Focally will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0).
 
+## [0.15.2] - 2026-12-22
+
+### Added
+- 🔕 **New toggle: "Silenciar Slack durante llamadas y reuniones"** (Settings → Calls, default on). When off, Focally skips the Slack DND snooze during calendar-meeting presence while macOS system DND, Slack status and session pause stay unchanged — notifications are silenced globally, Slack is left alone. Takes effect on the next call/meeting; a running snooze still expires naturally. Localized en/es/pt.
+
 ## [0.15.1] - 2026-12-16
 
 ### Fixed
