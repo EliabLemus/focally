@@ -111,6 +111,30 @@ struct PresenceCoordinatorTests {
         #expect(dnd.writes.count == dndWrites)
     }
 
+    @Test func testCalendarSlackDNDGateOffStillActivatesSystemDND() {
+        // slackDNDDuringPresence gates ONLY the Slack snooze: a video meeting
+        // with DND-for-video-calls enabled still activates system DND, and the
+        // calendar status is still written — only the snooze request is gone.
+        let slack = RecordingSlackService()
+        let dnd = RecordingDNDService()
+        let coordinator = DefaultPresenceCoordinator(
+            slackService: slack,
+            dndService: dnd,
+            now: { now },
+            callSettingsProvider: {
+                CallDetectionSettings(slackDNDDuringPresence: false)
+            }
+        )
+        coordinator.calendarSettingsUpdated(calendarSettings(show: true, dnd: true))
+        let meeting = makeMeeting(video: true)
+
+        coordinator.calendarMeetingUpdated(meeting)
+
+        #expect(slack.dndWrites.isEmpty)
+        #expect(dnd.writes == [.activate])
+        #expect(slack.statuses.last?.text == meeting.title)
+    }
+
     @Test func testCalendarDNDIsRestoredAfterManualFocusWithoutDNDEnds() {
         let (coordinator, slack, dnd) = makeCoordinator()
         coordinator.calendarSettingsUpdated(calendarSettings(show: true, dnd: true))

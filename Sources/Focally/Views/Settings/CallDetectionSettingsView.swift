@@ -10,6 +10,7 @@ struct CallDetectionSettingsView: View {
     @State private var callStatusEnabled = true
     @State private var callStatusMessage = CallDetectionSettings.defaultStatusMessage
     @State private var enableDNDDuringCalls = true
+    @State private var slackDNDDuringPresence = true
     @State private var pauseFocusDuringCalls = true
     // 3.1: what a capture WITHOUT an active calendar meeting means.
     @State private var uncorroboratedBrowserCapture: CallCaptureMode = .notice
@@ -54,6 +55,11 @@ struct CallDetectionSettingsView: View {
 
             Toggle("calls_enable_dnd", isOn: $enableDNDDuringCalls)
                 .accessibilityLabel(AppLanguage.shared.localizedString("calls_enable_dnd"))
+
+            // Gates only the Slack DND snooze; system Do Not Disturb above is
+            // unaffected. Applies to the NEXT call or meeting.
+            Toggle("calls_slack_dnd", isOn: $slackDNDDuringPresence)
+                .accessibilityLabel(AppLanguage.shared.localizedString("calls_slack_dnd"))
 
             Toggle("calls_pause_focus", isOn: $pauseFocusDuringCalls)
                 .accessibilityLabel(AppLanguage.shared.localizedString("calls_pause_focus"))
@@ -175,6 +181,11 @@ struct CallDetectionSettingsView: View {
         .onChange(of: enableDNDDuringCalls) { _, newValue in
             var settings = store.currentSettings()
             settings.enableDNDDuringCalls = newValue
+            store.save(settings)
+        }
+        .onChange(of: slackDNDDuringPresence) { _, newValue in
+            var settings = store.currentSettings()
+            settings.slackDNDDuringPresence = newValue
             store.save(settings)
         }
         .onChange(of: pauseFocusDuringCalls) { _, newValue in
@@ -324,6 +335,7 @@ struct CallDetectionSettingsView: View {
         let settings = store.currentSettings()
         callStatusEnabled = settings.callStatusEnabled
         enableDNDDuringCalls = settings.enableDNDDuringCalls
+        slackDNDDuringPresence = settings.slackDNDDuringPresence
         pauseFocusDuringCalls = settings.pauseFocusDuringCalls
         uncorroboratedBrowserCapture = settings.uncorroboratedBrowserCapture
         // Surface the stored (sanitized) message so empty shows the default.

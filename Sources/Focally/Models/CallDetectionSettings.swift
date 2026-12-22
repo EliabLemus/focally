@@ -16,6 +16,10 @@ struct CallDetectionSettings: Equatable {
     var callStatusEnabled: Bool
     var callStatusMessage: String
     var enableDNDDuringCalls: Bool
+    /// Gates ONLY the Slack DND snooze during call/meeting presence — system
+    /// DND is unaffected. Read at each presence apply, so changes take effect
+    /// on the NEXT call/meeting.
+    var slackDNDDuringPresence: Bool
     var pauseFocusDuringCalls: Bool
     /// TASK-058: per-client Slack emoji overrides (bundlePrefix → shortcode).
     var callClientEmojiOverrides: [String: String]
@@ -29,6 +33,7 @@ struct CallDetectionSettings: Equatable {
         callStatusEnabled: Bool = true,
         callStatusMessage: String = CallDetectionSettings.defaultStatusMessage,
         enableDNDDuringCalls: Bool = true,
+        slackDNDDuringPresence: Bool = true,
         pauseFocusDuringCalls: Bool = true,
         callClientEmojiOverrides: [String: String] = [:],
         unknownCallClientEmoji: String? = nil,
@@ -37,6 +42,7 @@ struct CallDetectionSettings: Equatable {
         self.callStatusEnabled = callStatusEnabled
         self.callStatusMessage = callStatusMessage
         self.enableDNDDuringCalls = enableDNDDuringCalls
+        self.slackDNDDuringPresence = slackDNDDuringPresence
         self.pauseFocusDuringCalls = pauseFocusDuringCalls
         self.callClientEmojiOverrides = callClientEmojiOverrides
         self.unknownCallClientEmoji = unknownCallClientEmoji
@@ -71,6 +77,7 @@ final class CallDetectionSettingsStore {
         static let callStatusEnabled = "callStatusEnabled"
         static let callStatusMessage = "callStatusMessage"
         static let enableDNDDuringCalls = "enableDNDDuringCalls"
+        static let slackDNDDuringPresence = "slackDNDDuringPresence"
         static let pauseFocusDuringCalls = "pauseFocusDuringCalls"
         static let callClientEmojiOverrides = "callClientEmojiOverrides"
         static let unknownCallClientEmoji = "unknownCallClientEmoji"
@@ -96,6 +103,9 @@ final class CallDetectionSettingsStore {
         if defaults.object(forKey: Key.enableDNDDuringCalls) != nil {
             settings.enableDNDDuringCalls = defaults.bool(forKey: Key.enableDNDDuringCalls)
         }
+        if defaults.object(forKey: Key.slackDNDDuringPresence) != nil {
+            settings.slackDNDDuringPresence = defaults.bool(forKey: Key.slackDNDDuringPresence)
+        }
         if defaults.object(forKey: Key.pauseFocusDuringCalls) != nil {
             settings.pauseFocusDuringCalls = defaults.bool(forKey: Key.pauseFocusDuringCalls)
         }
@@ -120,6 +130,7 @@ final class CallDetectionSettingsStore {
         defaults.set(settings.callStatusEnabled, forKey: Key.callStatusEnabled)
         defaults.set(CallDetectionSettings.sanitizedStatusMessage(settings.callStatusMessage), forKey: Key.callStatusMessage)
         defaults.set(settings.enableDNDDuringCalls, forKey: Key.enableDNDDuringCalls)
+        defaults.set(settings.slackDNDDuringPresence, forKey: Key.slackDNDDuringPresence)
         defaults.set(settings.pauseFocusDuringCalls, forKey: Key.pauseFocusDuringCalls)
         if settings.callClientEmojiOverrides.isEmpty {
             defaults.removeObject(forKey: Key.callClientEmojiOverrides)
@@ -148,6 +159,11 @@ final class CallDetectionSettingsStore {
     var enableDNDDuringCalls: Bool {
         get { currentSettings().enableDNDDuringCalls }
         set { var s = currentSettings(); s.enableDNDDuringCalls = newValue; save(s) }
+    }
+
+    var slackDNDDuringPresence: Bool {
+        get { currentSettings().slackDNDDuringPresence }
+        set { var s = currentSettings(); s.slackDNDDuringPresence = newValue; save(s) }
     }
 
     var pauseFocusDuringCalls: Bool {

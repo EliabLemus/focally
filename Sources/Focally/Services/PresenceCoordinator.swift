@@ -618,8 +618,12 @@ final class DefaultPresenceCoordinator: PresenceCoordinating {
         let shouldActivateDND = calendarSettings.activateDNDForVideoCalls && meeting.hasVideoCall
         let remainingMinutes = max(1, Int(ceil(meeting.endTime.timeIntervalSince(now()) / 60)))
         applySystemDND(shouldActivate: shouldActivateDND)
+        // slackDNDDuringPresence gates ONLY the Slack snooze — system DND above
+        // is unaffected. Read per-apply, so a toggle applies to the NEXT
+        // meeting; any snooze already running still expires naturally.
+        let callSettings = callSettingsProvider()
         applySlackDND(
-            request: shouldActivateDND
+            request: (shouldActivateDND && callSettings.slackDNDDuringPresence)
                 ? SlackDNDRequest(source: .calendar(meeting.id), minutes: remainingMinutes)
                 : nil
         )

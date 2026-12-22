@@ -347,6 +347,7 @@
 "calls_update_slack_status" = "Atualizar o status do Slack durante chamadas";
 "calls_status_message_help" = "Status exibido no Slack enquanto você está em uma chamada (máx. 256 caracteres).";
 "calls_enable_dnd" = "Ativar Não Perturbe durante chamadas";
+"calls_slack_dnd" = "Silenciar o Slack durante chamadas e reuniões";
 "calls_pause_focus" = "Pausar a sessão de foco durante chamadas";
 "calls_help" = "O Focally detecta quando você entra em uma chamada de áudio ou vídeo usando o microfone ou a câmera do seu Mac e atualiza sua presença automaticamente.";
 "calendar_sync_toggle" = "Mostrar reuniões do calendário no Slack";

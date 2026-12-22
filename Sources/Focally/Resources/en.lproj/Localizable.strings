@@ -347,6 +347,7 @@
 "calls_update_slack_status" = "Update Slack status during calls";
 "calls_status_message_help" = "Status shown in Slack while you are in a call (max 256 characters).";
 "calls_enable_dnd" = "Enable Do Not Disturb during calls";
+"calls_slack_dnd" = "Mute Slack during calls and meetings";
 "calls_pause_focus" = "Pause focus session during calls";
 "calls_help" = "Focally detects when you join an audio or video call using your Mac's microphone or camera, and updates your presence automatically.";
 "calendar_sync_toggle" = "Show calendar meetings in Slack";
