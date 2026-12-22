@@ -126,10 +126,13 @@ final class SlackStatusRestoreTests {
         )
     }
 
-    private func waitUntil(_ condition: @MainActor () -> Bool, maxTicks: Int = 300) async -> Bool {
-        for _ in 0..<maxTicks {
+    // CI-flake fix: Task.yield spinning can burn all ticks before an async
+    // retry lands on a loaded runner — poll on real time instead.
+    private func waitUntil(_ condition: @MainActor () -> Bool, timeout: TimeInterval = 5.0) async -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
             if condition() { return true }
-            await Task.yield()
+            try? await Task.sleep(nanoseconds: 10_000_000)
         }
         return condition()
     }
