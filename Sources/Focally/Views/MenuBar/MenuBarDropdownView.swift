@@ -83,17 +83,16 @@ struct MenuBarDropdownView: View {
 
             if let onAddMode {
                 Button(action: onAddMode) {
-                    HStack(spacing: 8) {
-                        Image(systemName: "plus.circle")
-                            .font(.system(size: 16))
-                        LocalizedText("menubar_add_mode")
-                            .font(.focallyBody)
+                    FocallyCard {
+                        HStack(spacing: 8) {
+                            Image(systemName: "plus.circle")
+                                .font(.system(size: 16))
+                            LocalizedText("menubar_add_mode")
+                                .font(.focallyBody)
+                        }
+                        .foregroundStyle(Color.focallyPrimary)
+                        .frame(maxWidth: .infinity)
                     }
-                    .foregroundStyle(Color.focallyPrimary)
-                    .frame(maxWidth: .infinity)
-                    .padding(12)
-                    .background(Color.focallySurfaceContainerLow)
-                    .clipShape(RoundedRectangle(cornerRadius: 12))
                 }
                 .buttonStyle(.plain)
             }
@@ -160,59 +159,58 @@ struct MenuBarDropdownView: View {
     }
 
     private var activeSessionCard: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                EmojiView(
-                    timerService.currentEmoji,
-                    customEmojiImageURLs: slackService.workspaceEmojiImageURLs,
-                    workspaceEmojiCodes: slackService.workspaceEmojiCodes,
-                    font: .system(size: 20),
-                    dimension: 20
-                )
+        FocallyCard {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    EmojiView(
+                        timerService.currentEmoji,
+                        customEmojiImageURLs: slackService.workspaceEmojiImageURLs,
+                        workspaceEmojiCodes: slackService.workspaceEmojiCodes,
+                        font: .system(size: 20),
+                        dimension: 20
+                    )
 
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(timerService.currentActivity)
-                        .font(.focallyBodyBold)
-                        .foregroundStyle(Color.focallyOnSurface)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(timerService.currentActivity)
+                            .font(.focallyBodyBold)
+                            .foregroundStyle(Color.focallyOnSurface)
 
-                    Text(timerService.isPaused ? AppLanguage.shared.localizedString("focus_paused") : timerService.phaseName)
-                        .font(.focallyCaption)
-                        .foregroundStyle(Color.focallyOnSurfaceVariant)
+                        Text(timerService.isPaused ? AppLanguage.shared.localizedString("focus_paused") : timerService.phaseName)
+                            .font(.focallyCaption)
+                            .foregroundStyle(Color.focallyOnSurfaceVariant)
+                    }
+
+                    Spacer()
+
+                    Button(action: { timerService.togglePause() }) {
+                        Image(systemName: timerService.isPaused ? "play.circle.fill" : "pause.circle.fill")
+                            .font(.system(size: 32))
+                            .foregroundStyle(.white)
+                    }
+                    .buttonStyle(.plain)
+
+                    Button(action: { timerService.resetToIdle() }) {
+                        Image(systemName: "stop.circle.fill")
+                            .font(.system(size: 32))
+                            .foregroundStyle(Color.focallyError)
+                    }
+                    .buttonStyle(.plain)
                 }
 
-                Spacer()
+                Text(timerService.remainingTimeString)
+                    .font(.system(size: 28, weight: .medium, design: .monospaced))
+                    .foregroundStyle(Color.focallyOnSurface)
+                    .monospacedDigit()
 
-                Button(action: { timerService.togglePause() }) {
-                    Image(systemName: timerService.isPaused ? "play.circle.fill" : "pause.circle.fill")
-                        .font(.system(size: 32))
-                        .foregroundStyle(.white)
-                }
-                .buttonStyle(.plain)
+                ProgressView(value: timerService.progress)
+                    .progressViewStyle(.linear)
+                    .tint(Color.focallyPrimary)
 
-                Button(action: { timerService.resetToIdle() }) {
-                    Image(systemName: "stop.circle.fill")
-                        .font(.system(size: 32))
-                        .foregroundStyle(Color.focallyError)
-                }
-                .buttonStyle(.plain)
+                Text(dndService.isDNDActive ? AppLanguage.shared.localizedString("focus_dnd_active") : AppLanguage.shared.localizedString("focus_dnd_inactive"))
+                    .font(.focallyCaption)
+                    .foregroundStyle(Color.focallyOnSurfaceVariant)
             }
-
-            Text(timerService.remainingTimeString)
-                .font(.system(size: 28, weight: .medium, design: .monospaced))
-                .foregroundStyle(Color.focallyOnSurface)
-                .monospacedDigit()
-
-            ProgressView(value: timerService.progress)
-                .progressViewStyle(.linear)
-                .tint(Color.focallyPrimary)
-
-            Text(dndService.isDNDActive ? AppLanguage.shared.localizedString("focus_dnd_active") : AppLanguage.shared.localizedString("focus_dnd_inactive"))
-                .font(.focallyCaption)
-                .foregroundStyle(Color.focallyOnSurfaceVariant)
         }
-        .padding(12)
-        .background(Color.focallySurfaceContainerLow)
-        .clipShape(RoundedRectangle(cornerRadius: 12))
         .overlay {
             RoundedRectangle(cornerRadius: 12)
                 .stroke(Color.focallyOutline, lineWidth: 0.5)
