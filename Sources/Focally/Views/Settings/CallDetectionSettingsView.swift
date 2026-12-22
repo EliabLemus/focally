@@ -29,8 +29,7 @@ struct CallDetectionSettingsView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: FocallySpacing.medium) {
-            Toggle("calls_update_slack_status", isOn: $callStatusEnabled)
-                .accessibilityLabel(AppLanguage.shared.localizedString("calls_update_slack_status"))
+            FocallyToggleButton(isOn: $callStatusEnabled, labelKey: "calls_update_slack_status")
 
             VStack(alignment: .leading, spacing: 6) {
                 TextField(
@@ -53,16 +52,13 @@ struct CallDetectionSettingsView: View {
                     .foregroundStyle(Color.focallyOnSurfaceVariant)
             }
 
-            Toggle("calls_enable_dnd", isOn: $enableDNDDuringCalls)
-                .accessibilityLabel(AppLanguage.shared.localizedString("calls_enable_dnd"))
+            FocallyToggleButton(isOn: $enableDNDDuringCalls, labelKey: "calls_enable_dnd")
 
             // Gates only the Slack DND snooze; system Do Not Disturb above is
             // unaffected. Applies to the NEXT call or meeting.
-            Toggle("calls_slack_dnd", isOn: $slackDNDDuringPresence)
-                .accessibilityLabel(AppLanguage.shared.localizedString("calls_slack_dnd"))
+            FocallyToggleButton(isOn: $slackDNDDuringPresence, labelKey: "calls_slack_dnd")
 
-            Toggle("calls_pause_focus", isOn: $pauseFocusDuringCalls)
-                .accessibilityLabel(AppLanguage.shared.localizedString("calls_pause_focus"))
+            FocallyToggleButton(isOn: $pauseFocusDuringCalls, labelKey: "calls_pause_focus")
 
             // 3.1: capture without an active calendar meeting.
             VStack(alignment: .leading, spacing: 6) {

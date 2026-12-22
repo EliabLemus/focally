@@ -46,7 +46,7 @@ struct FocusSetupView: View {
             .background(Color.focallySurfaceContainerLow)
             .clipShape(RoundedRectangle(cornerRadius: 20))
 
-            Toggle("setup_dont_show_again", isOn: $dontShowAgain)
+            FocallyToggleButton(isOn: $dontShowAgain, labelKey: "setup_dont_show_again")
 
             HStack {
                 Spacer()

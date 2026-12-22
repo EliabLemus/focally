@@ -478,15 +478,15 @@ struct FocusModeEditSheet: View {
 
                     VStack(alignment: .leading, spacing: 18) {
                         // macOS DND Toggle (independent)
-                        Toggle("edit_mode_enable_macos_dnd", isOn: $draftMode.enableMacOSDND)
+                        FocallyToggleButton(isOn: $draftMode.enableMacOSDND, labelKey: "edit_mode_enable_macos_dnd")
                             .font(.focallyBody)
 
                         // Slack DND Toggle (independent)
-                        Toggle("edit_mode_enable_slack_dnd", isOn: $draftMode.enableSlackDND)
+                        FocallyToggleButton(isOn: $draftMode.enableSlackDND, labelKey: "edit_mode_enable_slack_dnd")
                             .font(.focallyBody)
 
                         // Pomodoro Toggle (independent)
-                        Toggle("edit_mode_enable_pomodoro", isOn: $draftMode.enablePomodoro)
+                        FocallyToggleButton(isOn: $draftMode.enablePomodoro, labelKey: "edit_mode_enable_pomodoro")
                             .font(.focallyBody)
 
                         // Pomodoro Settings (DisclosureGroup, shown when Pomodoro enabled)

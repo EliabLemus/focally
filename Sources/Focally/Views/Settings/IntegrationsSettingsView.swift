@@ -46,19 +46,15 @@ struct IntegrationsSettingsView: View {
                 calendarEnabledBinding.wrappedValue.toggle()
             }
 
-            Toggle("show_calendar_in_slack", isOn: $calendarService.showCalendarInSlack)
-                .accessibilityLabel(
-                    AppLanguage.shared.localizedString("show_calendar_in_slack")
-                )
+            FocallyToggleButton(isOn: $calendarService.showCalendarInSlack, labelKey: "show_calendar_in_slack")
 
-            Toggle(
-                "calendar_sync_toggle",
+            FocallyToggleButton(
                 isOn: Binding(
                     get: { calendarService.calendarSlackSyncEnabled },
                     set: { calendarService.calendarSlackSyncEnabled = $0 }
-                )
+                ),
+                labelKey: "calendar_sync_toggle"
             )
-            .accessibilityLabel(AppLanguage.shared.localizedString("calendar_sync_toggle"))
 
             LocalizedText("calendar_sync_help")
                 .font(.focallyCaption)
@@ -79,9 +75,8 @@ struct IntegrationsSettingsView: View {
                 AppLanguage.shared.localizedString("calendar_title_display")
             )
 
-            Toggle("use_event_emojis", isOn: $calendarService.useEventEmojisForStatus)
+            FocallyToggleButton(isOn: $calendarService.useEventEmojisForStatus, labelKey: "use_event_emojis")
                 .disabled(!calendarService.showCalendarInSlack)
-                .accessibilityLabel(AppLanguage.shared.localizedString("use_event_emojis"))
 
             LocalizedText("use_event_emojis_help")
                 .font(.focallyCaption)
